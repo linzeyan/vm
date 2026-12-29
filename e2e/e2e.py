@@ -485,6 +485,8 @@ def memory():
     check(f"unused memory goes back to Windows ({before} MB to {now} MB after {time.time() - t:.0f} s)", now <= before - 700)
     check(f"but not what a program still uses ({now} MB)", now > 300)
     vm("shell", VM, "pkill -f urandom")
+    threads = int(powershell(f"(Get-Process -Id {read(f'{DATA}/machines/{VM}/pid')}).Threads.Count"))
+    check(f"QEMU keeps the threads for its disk while it is idle ({threads})", threads >= 64)
 
 
 def disk_full():

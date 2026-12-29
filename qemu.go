@@ -24,6 +24,7 @@ func (m *Machine) launch(qemu string) error {
 		"-name", m.Name, "-L", m.firmware(qemu),
 		"-accel", "whpx", "-accel", "tcg,tb-size=256", "-cpu", "max",
 		"-smp", strconv.Itoa(m.CPUs), "-m", strconv.Itoa(m.MemoryMB),
+		"-object", "main-loop,id=main-loop,thread-pool-min=64",
 		"-drive", "id=disk,if=virtio,file="+diskFile+",format=qcow2,discard=unmap,werror=stop",
 		"-drive", "if=virtio,format=raw,read-only=on,file.driver=vvfat,file.dir=seed,file.label=cidata",
 		"-nic", fmt.Sprintf("user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:%d-:22", m.SSHPort),
