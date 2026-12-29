@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"testing"
 	"time"
 	"unicode/utf16"
+	"unsafe"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -500,22 +502,74 @@ func TestMemoryIsReturnedOnlyWhenUnused(t *testing.T) {
 	for _, c := range []struct {
 		what                   string
 		use                    memoryUse
-		kept                   int
+		kept, left             int
 		returnable, idleCaches bool
 	}{
-		{"idle, a big program ended", memoryUse{0, 0, 2000, 1700, 100, 1800}, 0, true, false},
-		{"the same while it works", memoryUse{0.9, 0.9, 2000, 1700, 100, 1800}, 0, false, false},
-		{"idle, but the memory is in use", memoryUse{0, 0, 2000, 300, 100, 1800}, 0, false, false},
-		{"already returned", memoryUse{0, 0, 2000, 1700, 100, 60}, 0, false, false},
-		{"idle for minutes, files in the cache", memoryUse{0, 0, 2000, 300, 1400, 1800}, 0, false, true},
-		{"it worked a minute ago", memoryUse{0, 0.4, 2000, 300, 1400, 1800}, 0, false, false},
-		{"the rest of the cache cannot be dropped", memoryUse{0, 0, 2000, 900, 600, 1200}, 600, false, false},
+		{"idle, a big program ended", memoryUse{0, 0, 2000, 1700, 100, 1800}, 0, 0, true, false},
+		{"the same while it works", memoryUse{0.9, 0.9, 2000, 1700, 100, 1800}, 0, 0, false, false},
+		{"idle, but the memory is in use", memoryUse{0, 0, 2000, 300, 100, 1800}, 0, 0, false, false},
+		{"already returned", memoryUse{0, 0, 2000, 1700, 100, 60}, 0, 0, false, false},
+		{"idle for minutes, files in the cache", memoryUse{0, 0, 2000, 300, 1400, 1800}, 0, 0, false, true},
+		{"it worked a minute ago", memoryUse{0, 0.4, 2000, 300, 1400, 1800}, 0, 0, false, false},
+		{"QEMU itself needs more than the rest", memoryUse{0, 0, 2000, 1700, 100, 700}, 0, 350, false, false},
+		{"another program ended after that", memoryUse{0, 0, 2000, 1700, 100, 1200}, 0, 350, true, false},
+		{"the rest of the cache cannot be dropped", memoryUse{0, 0, 2000, 900, 600, 1200}, 600, 0, false, false},
 	} {
-		if got := c.use.returnable(); got != c.returnable {
+		if got := c.use.returnable(c.left); got != c.returnable {
 			t.Errorf("%s: returnable is %v", c.what, got)
 		}
 		if got := c.use.cacheIsIdle(c.kept); got != c.idleCaches {
 			t.Errorf("%s: cacheIsIdle is %v", c.what, got)
+		}
+	}
+}
+
+// Addresses from 4 GB on are what QEMU keeps after the first 3 GB.
+func TestFreePartsOfTheMemory(t *testing.T) {
+	flags := make([]byte, (4*gb/pageSize+3)*8)
+	for _, page := range []int{1, 2, 5, 4*gb/pageSize + 1, 4*gb/pageSize + 2} {
+		binary.LittleEndian.PutUint64(flags[page*8:], freePage|1<<3)
+	}
+	binary.LittleEndian.PutUint64(flags[3*8:], ^uint64(freePage))
+	want := []part{{pageSize, 2 * pageSize}, {5 * pageSize, pageSize}, {3*gb + pageSize, 2 * pageSize}}
+	if got, err := freeParts(bytes.NewReader(flags)); err != nil || !slices.Equal(got, want) {
+		t.Errorf("got %v, %v", got, err)
+	}
+	if _, err := freeParts(bytes.NewReader(flags[:12])); err == nil {
+		t.Error("half a page is not an error")
+	}
+}
+
+// Linux may take a page that was free a moment ago, so its content must stay.
+func TestMemoryThatIsTakenAwayKeepsItsContent(t *testing.T) {
+	const size = 300 << 20
+	at, err := windows.VirtualAlloc(0, size, windows.MEM_COMMIT|windows.MEM_RESERVE, windows.PAGE_READWRITE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.VirtualFree(at, 0, windows.MEM_RELEASE)
+	memory := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(nil), at)), size)
+	for i := range memory {
+		memory[i] = byte(i >> 12)
+	}
+	self := windows.CurrentProcess()
+	if found, err := biggestRegion(self); err != nil || found != at {
+		t.Fatalf("got %x, %v, want %x", found, err, at)
+	}
+	before, err := workingSetMB(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := takeAway(self, at+size/2, size/2); err != nil {
+		t.Fatal(err)
+	}
+	after, err := workingSetMB(self)
+	if err != nil || after > before-140 || after < before-160 {
+		t.Errorf("%d MB, and %d MB after 150 MB were taken away, %v", before, after, err)
+	}
+	for i := range memory {
+		if memory[i] != byte(i>>12) {
+			t.Fatalf("byte %d is not what it was", i)
 		}
 	}
 }

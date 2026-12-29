@@ -477,11 +477,14 @@ def ports():
 
 
 def memory():
+    vm("shell", VM, "setsid python3 -c 'import os, time; x = os.urandom(300_000_000); time.sleep(300)' >/dev/null 2>&1 </dev/null &")
     vm("shell", VM, "python3 -c 'x = b\"x\" * 1_100_000_000'")
     before, t = held_mb(), time.time()
     while (now := held_mb()) > before - 700 and time.time() - t < 240:
         time.sleep(3)
     check(f"unused memory goes back to Windows ({before} MB to {now} MB after {time.time() - t:.0f} s)", now <= before - 700)
+    check(f"but not what a program still uses ({now} MB)", now > 300)
+    vm("shell", VM, "pkill -f urandom")
 
 
 def disk_full():
