@@ -1,6 +1,6 @@
 # vm
 
-一個 `vm.exe`，在 Windows 上建立和使用 Ubuntu 24.04 虛擬機。不用安裝、不用管理員權限。需要 x64 處理器：在 ARM 的 Windows 上，[QEMU 一開機就會結束](https://github.com/linzeyan/qemu-msys2)。
+一個 `vm.exe`，在 Windows 上建立和使用 Ubuntu 24.04 虛擬機。不用安裝、不用管理員權限。給 x64 的 Windows 用，在 ARM 的 Windows 上要[換一份 QEMU](#qemu)。
 
 從[最新的發行版](https://github.com/linzeyan/vm/releases/latest)下載 `vm-<版本>-windows-amd64.zip`，解開就能用。第一次用時會問 [QEMU](#qemu) 要從哪裡來。
 
@@ -49,6 +49,8 @@ vm qemu qemu-11.2.0-1-windows-amd64.zip     用從發行版下載的檔案
 先把 `qemu-11.2.0-1-windows-amd64.zip` 放在 `vm.exe` 旁邊的話，會直接用它，不會再問。
 
 在腳本裡或由其他程式執行時不會跳視窗，只會回報錯誤。
+
+在 ARM 的 Windows 上，下載的這一份一開機就會結束，要用 `vm qemu` 換成 ARM64 版的 QEMU。ARM 的處理器不能直接執行 x64 的 Ubuntu，只能純模擬，會慢很多。
 
 ## 更新
 
