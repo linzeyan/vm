@@ -1,6 +1,6 @@
 # vm
 
-一個 `vm.exe`，在 Windows 上建立和使用 Ubuntu 24.04 虛擬機。不用安裝、不用管理員權限。給 x64 的 Windows 用，在 ARM 的 Windows 上要[換一份 QEMU](#qemu)。
+一個 `vm.exe`，在 Windows 上建立和使用 Linux 虛擬機。不用安裝、不用管理員權限。給 x64 的 Windows 用，在 ARM 的 Windows 上要[換一份 QEMU](#qemu)。
 
 從[最新的發行版](https://github.com/linzeyan/vm/releases/latest)下載 `vm-<版本>-windows-amd64.zip`，解開就能用。第一次用時會問 [QEMU](#qemu) 要從哪裡來。
 
@@ -8,7 +8,8 @@
 
 ```
 vm new                   建立一台 ubuntu 並開機，第一次會下載 Ubuntu（約 240 MB）
-vm new dev               同上，名稱自己取；已經有 ubuntu 時就要自己取
+vm new --os debian       裝別的系統，見下面的「系統」。名稱預設就是系統的名稱
+vm new dev               名稱自己取；同名的已經存在時就要自己取
 vm new dev --user me     使用者名稱也自己取
 vm                       進入 shell（只有一台時）
 vm shell dev             進入指定的那台，沒開機會先開
@@ -35,6 +36,22 @@ vm version
 - VM 裡的 `/mnt/c` 就是 Windows 的 `C:\`，權限跟你的 Windows 帳號一樣。
 - Windows 的 `V:` 就是 VM 的硬碟，`V:\home\<使用者名稱>` 是家目錄。第二台用 `W:`，以此類推，`vm ls` 看得到。
 - 指令只有一個參數時照原樣交給 shell，可以用 `|`、`$HOME`；有多個參數時，每個參數都當成純文字。
+
+## 系統
+
+| `--os` | 系統 | 下載 | 裝套件的指令 |
+|---|---|---|---|
+| `ubuntu`（預設） | Ubuntu 24.04 | 240 MB | `apt-get` |
+| `ubuntu26` | Ubuntu 26.04 | 400 MB | `apt-get` |
+| `debian` | Debian 13 | 330 MB | `apt-get` |
+| `fedora` | Fedora 45 | 580 MB | `dnf` |
+| `arch` | Arch Linux | 550 MB | `pacman` |
+| `alpine` | Alpine 3.24 | 180 MB | `apk` |
+| `rocky` | Rocky Linux 10 | 570 MB | `dnf` |
+| `alma` | AlmaLinux 10 | 520 MB | `dnf` |
+| `opensuse` | openSUSE Leap 16.1 | 340 MB | `zypper` |
+
+下面寫的功能每一種都能用，除了 Alpine 不能用 VS Code 的 Remote - SSH（[VS Code 不支援](https://code.visualstudio.com/docs/remote/ssh#_remote-ssh-limitations)）。Arch 第一次開機會先更新整個系統。
 
 ## QEMU
 
@@ -86,7 +103,7 @@ port 已經被 Windows 的程式（包含 WSL）用掉時不會去搶，`vm port
 
 ## 初始化腳本
 
-一般的 bash 腳本，用你在 VM 裡的帳號執行，需要 root 的地方寫 `sudo`。例如：
+一般的 bash 腳本，用你在 VM 裡的帳號執行，需要 root 的地方寫 `sudo`。例如在 Ubuntu 或 Debian：
 
 ```bash
 set -e
@@ -133,7 +150,7 @@ wslpath -w .                                轉換路徑，-u 是反方向
 
 指令最前面加 `--json`，例如 `vm --json ls`。`ls` 和 `port` 在 stdout 輸出 JSON；stderr 每一行是一個 JSON 物件，回報進度和錯誤。[VDITerm](https://github.com/linzeyan/VDITerm) 的虛擬機功能就是這樣用的。
 
-`vm --json ls` 是陣列，每台一個物件：`name`、`state`（`stopped`、`running`、`waiting for disk space`）、`cpus`、`memoryMB`、`usedGB`、`diskGB`、`drive`（沒掛上就是空字串）、`resized`（CPU 或記憶體改了，下次開機才生效）。
+`vm --json ls` 是陣列，每台一個物件：`name`、`system`（`--os` 的值）、`state`（`stopped`、`running`、`waiting for disk space`）、`cpus`、`memoryMB`、`usedGB`、`diskGB`、`drive`（沒掛上就是空字串）、`resized`（CPU 或記憶體改了，下次開機才生效）。
 
 `vm --json port NAME` 也是陣列：`windows`、`machine`、`problem`（空字串代表能用）、`added`（使用者自己加的，可以移除；其他的會跟著 VM 裡的程式出現和消失）。
 
@@ -141,7 +158,7 @@ wslpath -w .                                轉換路徑，-u 是反方向
 
 `vm --json qemu` 是 `{"path":"…"}`，沒有 QEMU 就是空字串，不會下載。`vm --json qemu download` 和 `vm --json qemu PATH` 做完後印出同樣的物件。
 
-stderr 每行一個物件：`event`、`text`（英文說明）。`downloading` 另有 `code`（`qemu`、`ubuntu`、`vm`），開始時有 `text`，之後是 `percent`。`error` 另有 `code`。
+stderr 每行一個物件：`event`、`text`（英文說明）。`downloading` 另有 `code`（`qemu`、`vm` 或系統的名稱），開始時有 `text`，之後是 `percent`。`error` 另有 `code`。
 
 | `event` | 意思 |
 |---|---|
@@ -150,7 +167,7 @@ stderr 每行一個物件：`event`、`text`（英文說明）。`downloading` �
 | `warning` | 有一部分不能用，但會繼續 |
 | `error` | 失敗，是最後一行 |
 
-`code` 有 `memory`、`disk full`、`missing`、`exists`、`busy`、`still on`（90 秒還沒關機）、`no qemu`（要先下載或設定路徑，什麼都還沒做）、`qemu`（下載、核對或路徑不對）、`download`（Ubuntu 下載失敗）、`user`（Ubuntu 自己已經有這個使用者或群組）、`init`、`interrupted`、`lost`（連線中斷）、`off`、`usage`。其他錯誤沒有 `code`，直接顯示 `text`。
+`code` 有 `memory`、`disk full`、`missing`、`exists`、`busy`、`still on`（90 秒還沒關機）、`no qemu`（要先下載或設定路徑，什麼都還沒做）、`qemu`（下載、核對或路徑不對）、`download`（系統下載失敗）、`user`（Linux 自己已經有這個使用者或群組）、`init`、`interrupted`、`lost`（連線中斷）、`off`、`usage`。其他錯誤沒有 `code`，直接顯示 `text`。
 
 ## 檔案位置
 
@@ -160,7 +177,7 @@ stderr 每行一個物件：`event`、`text`（英文說明）。`downloading` �
 |---|---|
 | `.config\vm\` | `settings.json`：QEMU 的位置、要不要自動更新 |
 | `.local\share\vm\` | `machines\<名稱>\` 是一台 VM：硬碟 `disk.qcow2`、設定 `vm.json`、SSH 金鑰、開機紀錄 `serial.log`、`qemu.log`、`init.log`、`helper.log`。`qemu-<編號>\` 是解開的 QEMU，所有 VM 共用；換版本後，舊的等到沒有 VM 在用才刪掉 |
-| `.cache\vm\` | 下載的 Ubuntu，新增 VM 時共用。隨時可以刪，下次新增 VM 會重新下載 |
+| `.cache\vm\` | 下載的系統，新增 VM 時共用。隨時可以刪，下次需要時再下載 |
 
 - 要放到別的地方（例如 D 槽），先設環境變數 `XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_CACHE_HOME`，值是上一層的完整路徑，`vm` 會在裡面建一個 `vm` 資料夾。其他用 XDG 的程式也會跟著換位置。
 - 已經有 VM 時改 `XDG_DATA_HOME`，要先關掉所有 VM，再把 `vm` 資料夾搬過去，不然會找不到它們。
@@ -177,6 +194,7 @@ make build           編出 build/vm.exe
 make lint            格式和靜態檢查
 make test            單元測試（在 Windows 上跑）
 make e2e             真的建立、使用、刪除一台 VM，約 12 分鐘，要有 2 GB 可用的記憶體
+python3 e2e/e2e.py build/vm.exe debian     同上，換成別的系統，約 5 分鐘
 make check           lint + test + e2e
 make dist            把 vm.exe 和 QEMU 放到 Windows 的 Downloads\vm\
 make package         發行版的檔案，放在 build/package/

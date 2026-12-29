@@ -25,6 +25,7 @@ import (
 // Machine is one virtual machine. Everything it owns is in its own folder.
 type Machine struct {
 	Name     string `json:"-"`
+	System   string `json:"system"`
 	User     string `json:"user"`
 	CPUs     int    `json:"cpus"`
 	MemoryMB int    `json:"memoryMB"`
@@ -45,11 +46,16 @@ var (
 
 const defaultUser = "dev"
 
-// systemNames are the users and groups that Ubuntu has already.
-var systemNames = strings.Fields(`_apt _ssh adm admin audio backup bin cdrom daemon dhcpcd dialout dip disk fax floppy games
-	input irc kmem kvm list lp lxd mail man messagebus netdev news nobody nogroup operator plugdev pollinate proxy render root
-	sasl sgx shadow src sshd staff sudo sync sys systemd-journal systemd-network systemd-resolve systemd-timesync tape tty users
-	utmp uucp video voice www-data`)
+// systemNames are the users and groups that one of the systems has already.
+var systemNames = strings.Fields(`
+	_apt _chrony _ssh abuild adm admin alpm audio audit backup bin cdrom chrony clock cron daemon dbus
+	dhcpcd dialout dip disk empower fax floppy ftp games geoclue guest halt http input irc klogd kmem kvm
+	list lock log lp lxd mail man mem messagebus netdev network news nobody nogroup ntp operator optical
+	ping pipewire plugdev polkitd pollinate power printadmin proc proxy render rfkill root rpc rpcuser
+	rtkit sasl scanner setroubleshoot sgx shadow shutdown smmsp src sshd sssd staff storage sudo sync sys
+	systemd-coredump systemd-imds systemd-journal systemd-journal-remote systemd-network systemd-oom
+	systemd-resolve systemd-timesync tape tcpdump trusted tss tty unbound usbmuxd users utempter utmp uucp
+	uuidd video voice wheel www-data`)
 
 func (m *Machine) path(name string) string {
 	return filepath.Join(dataDir(), "machines", m.Name, name)
@@ -67,7 +73,7 @@ func checkUser(name string) error {
 		return fmt.Errorf("%q cannot be a user name: use a-z, 0-9, _ and -, at most 32 characters, and begin with a letter", name)
 	}
 	if slices.Contains(systemNames, name) {
-		return problemf("user", "%q cannot be the user name, Ubuntu uses it itself", name)
+		return problemf("user", "%q cannot be the user name, Linux uses it itself", name)
 	}
 	return nil
 }
@@ -101,7 +107,7 @@ func (m *Machine) load() error {
 	if err != nil {
 		return err
 	}
-	saved := Machine{Name: m.Name, User: defaultUser}
+	saved := Machine{Name: m.Name, System: defaultSystem, User: defaultUser}
 	if err := json.Unmarshal(b, &saved); err != nil {
 		return fmt.Errorf("%s: %w", m.path(settingsFile), err)
 	}
@@ -134,7 +140,8 @@ func (m *Machine) save() error {
 }
 
 func (m *Machine) create() error {
-	if err := cmp.Or(checkName(m.Name), checkUser(m.User), m.checkFolder()); err != nil {
+	system, err := findSystem(m.System)
+	if err := cmp.Or(err, checkName(m.Name), checkUser(m.User), m.checkFolder()); err != nil {
 		return err
 	}
 	if _, err := needQEMU(); err != nil {
@@ -152,7 +159,7 @@ func (m *Machine) create() error {
 		return problemf("exists", "%s already exists, use another name: vm new NAME", m.Name)
 	}
 
-	image, err := ubuntuImage(imageBase)
+	image, err := system.download()
 	if err != nil {
 		return problemf("download", "%w", err)
 	}
@@ -162,7 +169,7 @@ func (m *Machine) create() error {
 	if err := m.growDisk(m.DiskGB); err != nil {
 		return err
 	}
-	if err := m.writeSeed(); err != nil {
+	if err := m.writeSeed(system.first); err != nil {
 		return err
 	}
 	if m.Drive, err = newDrive(); err != nil {

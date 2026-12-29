@@ -8,8 +8,20 @@ else
 fi
 if ! [ -x /usr/bin/sshfs ]; then
   cloud-init status --wait >/dev/null || cloud-init status --long
-  apt="sudo DEBIAN_FRONTEND=noninteractive apt-get -qq -o DPkg::Lock::Timeout=120 -o Acquire::Retries=3"
-  $apt update && $apt install -y sshfs >/dev/null || exit 1
+  if [ -x /usr/bin/apt-get ]; then
+    apt="sudo DEBIAN_FRONTEND=noninteractive apt-get -qq -o DPkg::Lock::Timeout=120 -o Acquire::Retries=3"
+    $apt update && $apt install -y sshfs >/dev/null
+  elif [ -x /usr/bin/dnf ]; then
+    dnf="sudo dnf -qy --setopt=install_weak_deps=0 install"
+    { [ -e /etc/fedora-release ] || $dnf epel-release; } >/dev/null && $dnf fuse-sshfs >/dev/null
+  elif [ -x /usr/bin/zypper ]; then
+    sudo zypper --non-interactive --quiet install --no-recommends sshfs >/dev/null
+  elif [ -x /usr/bin/pacman ]; then
+    pacman="sudo pacman --noconfirm --noprogressbar"
+    sudo modprobe -a fuse binfmt_misc && $pacman -Sy --needed archlinux-keyring >/dev/null && $pacman -Su sshfs >/dev/null
+  else
+    sudo apk add -q sshfs
+  fi || exit 1
 fi
 timeout 20 bash -c 'until mountpoint -q /mnt/c; do sleep 0.1; done' || { echo 'C:\ did not appear at /mnt/c'; exit 1; }
 
@@ -27,9 +39,10 @@ case $path in
   *[\&\|\<\>^%\"]*) echo "code: cmd.exe cannot take the name $path" >&2; exit 1 ;;
   /mnt/c | /mnt/c/*) exec cmd.exe /c code "$path" ;;
 esac
-exec cmd.exe /c code --remote "ssh-remote+vm-$(hostname)" "$path"
+exec cmd.exe /c code --remote "ssh-remote+vm-$(uname -n)" "$path"
 EOF
   sudo chmod 755 $bin/code
   sudo mv "$run.part" "$run" || exit 1
 fi
+[ -e /proc/sys/fs/binfmt_misc/register ] || sudo sh -c 'modprobe binfmt_misc; mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc'
 [ -e /proc/sys/fs/binfmt_misc/vm-run ] || echo ":vm-run:M::MZ::$run:F" | sudo tee /proc/sys/fs/binfmt_misc/register >/dev/null

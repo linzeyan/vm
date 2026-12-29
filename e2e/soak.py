@@ -145,10 +145,10 @@ def one_round():
     r = {"stamp": stamp, "problems": problems}
 
     def state():
-        code, out, err = vm("ls")
+        code, out, err = vm("--json", "ls")
         if code:
             raise RuntimeError(f"vm ls failed with {code}: {err or out}")
-        return next((line.split() for line in out.split("\n") if line.startswith(VM + " ")), None)
+        return next((m for m in json.loads(out) if m["name"] == VM), None)
 
     def timed(*args):
         t = time.time()
@@ -158,19 +158,19 @@ def one_round():
             problems.append(f"vm {args[0]} failed: {err}")
 
     try:
-        line = state()
-        if not line:
+        machine = state()
+        if not machine:
             raise RuntimeError("there is no machine called " + VM)
         known = {line for b in before for line in b.get("pauses", [])}
         r["pauses"] = [line for line in open(f"{MACHINE}/helper.log").read().split("\n") if "stood still" in line and line not in known]
         problems += r["pauses"]
-        if line[1] == "running":
-            r["idle_mb"] = windows(stamp, line[-1])["qemu"]["memory_mb"]
-        if line[1] != "running":
+        if machine["state"] == "running":
+            r["idle_mb"] = windows(stamp, machine["drive"])["qemu"]["memory_mb"]
+        if machine["state"] != "running":
             up_since = windows(stamp, "V:")["up_since"]
             r["was_off"] = "Windows restarted" if not last or up_since > last["windows"]["time"] else "Windows did not restart"
             if r["was_off"] != "Windows restarted":
-                problems.append(f"the machine was {line[1]}, but Windows did not restart")
+                problems.append(f"the machine was {machine['state']}, but Windows did not restart")
             timed("start", VM)
         elif now.strftime("%H:%M") >= DAILY_RESTART and not any("stop" in b and b["stamp"][:10] == stamp[:10] for b in before):
             timed("stop", VM)
@@ -196,7 +196,7 @@ def one_round():
                 problems.append(what)
 
         time.sleep(2)
-        r["windows"] = w = windows(stamp, state()[-1])
+        r["windows"] = w = windows(stamp, state()["drive"])
         clock = float(vm("shell", VM, "date +%s.%N")[1]) - w["time"]
         r["disk_mb"] = os.path.getsize(f"{MACHINE}/disk.qcow2") >> 20
         r["clock_off_s"] = round(clock, 1)

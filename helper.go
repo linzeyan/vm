@@ -22,11 +22,13 @@ import (
 	"vm/interop"
 )
 
-var makeSocketFolder = fmt.Sprintf("sudo install -d -o %d /run/vm && rm -f %s", guestUserID, interop.Socket)
+var makeSocketFolder = fmt.Sprintf(`sudo install -d -o %d /run/vm && rm -f %s || exit
+[ ! -e /sys/fs/selinux/enforce ] || sudo chcon -t user_tmp_t /run/vm`, guestUserID, interop.Socket)
 
 const mountC = `
 until [ -x /usr/bin/sshfs ]; do sleep 1; done
 sudo umount -l /mnt/c 2>/dev/null
+[ -e /dev/fuse ] || sudo modprobe fuse
 sudo mkdir -p /mnt/c
 exec sudo sshfs -f -o passive,sshfs_sync,dir_cache=no,attr_timeout=0,allow_other,uid=1000,gid=1000,umask=022 :/C:/ /mnt/c`
 
@@ -112,7 +114,7 @@ func (m *Machine) serve(client *ssh.Client, d *drive) error {
 		return err
 	}
 	defer s.Close()
-	if out, err := s.CombinedOutput(makeSocketFolder); err != nil {
+	if out, err := s.CombinedOutput("sh -c " + quote(makeSocketFolder)); err != nil {
 		return fmt.Errorf("%w: %s", err, out)
 	}
 	l, err := client.ListenUnix(interop.Socket)

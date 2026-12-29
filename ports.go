@@ -35,7 +35,7 @@ type forwarding struct {
 
 const portsFile = "ports.json"
 
-// listeningPorts leaves out programs that cannot be reached at localhost, and the SSH server we use ourselves.
+// listeningPorts leaves out programs that cannot be reached at localhost, the SSH server we use ourselves, and LLMNR.
 func listeningPorts(report string) map[int]int {
 	ports := map[int]int{}
 	for entry := range strings.FieldsSeq(report) {
@@ -43,7 +43,7 @@ func listeningPorts(report string) map[int]int {
 		switch address {
 		case "00000000", "0100007F",
 			"00000000000000000000000000000000", "00000000000000000000000001000000", "0000000000000000FFFF00000100007F":
-			if p, err := strconv.ParseUint(port, 16, 16); err == nil && p != 22 {
+			if p, err := strconv.ParseUint(port, 16, 16); err == nil && p != 22 && p != 5355 {
 				ports[int(p)] = int(p)
 			}
 		}

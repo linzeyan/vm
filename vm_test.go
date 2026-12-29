@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -119,14 +118,14 @@ func TestUserNames(t *testing.T) {
 		}
 	}
 	useTempHome(t)
-	if err := (&Machine{Name: "a", User: "root"}).create(); err == nil || !strings.Contains(err.Error(), "root") {
+	if err := (&Machine{Name: "a", System: defaultSystem, User: "root"}).create(); err == nil || !strings.Contains(err.Error(), "root") {
 		t.Error("vm new does not check it:", err)
 	}
 }
 
 func TestSettingsSurviveARestart(t *testing.T) {
 	useTempHome(t)
-	want := Machine{Name: "dev", User: "me", CPUs: 2, MemoryMB: 2048, DiskGB: 20, SSHPort: 4242, Ports: map[int]int{8080: 80}}
+	want := Machine{Name: "dev", System: "debian", User: "me", CPUs: 2, MemoryMB: 2048, DiskGB: 20, SSHPort: 4242, Ports: map[int]int{8080: 80}}
 	if err := os.MkdirAll(want.path(""), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -173,11 +172,11 @@ func TestLockKeepsOthersOut(t *testing.T) {
 
 func TestDownloadRejectsADamagedImage(t *testing.T) {
 	good := []byte("disk image")
-	sum := sha256.Sum256(good)
+	sum := fmt.Sprintf("%x", sha256.Sum256(good))
 	served := []byte("disk imagE")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "SHA256SUMS") {
-			w.Write([]byte("00 *other.img\n" + hex.EncodeToString(sum[:]) + " *" + imageName + "\n"))
+		if r.URL.Path == "/sums" {
+			w.Write([]byte(strings.Repeat("0", 64) + " *other.img\n" + sum + " *linux.img\n"))
 			return
 		}
 		w.Write(served)
@@ -185,14 +184,15 @@ func TestDownloadRejectsADamagedImage(t *testing.T) {
 	defer server.Close()
 	useTempHome(t)
 
-	if path, err := ubuntuImage(server.URL + "/"); err == nil {
+	linux := system{name: "linux", image: server.URL + "/linux.img", sums: server.URL + "/sums"}
+	if path, err := linux.download(); err == nil {
 		t.Fatal("accepted", path)
 	}
 	if left, _ := filepath.Glob(filepath.Join(cacheDir(), "*.img*")); len(left) != 1 || !strings.HasSuffix(left[0], ".lock") {
 		t.Fatal("left behind:", left)
 	}
 	served = good
-	path, err := ubuntuImage(server.URL + "/")
+	path, err := linux.download()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,8 +200,36 @@ func TestDownloadRejectsADamagedImage(t *testing.T) {
 		t.Fatalf("got %q", b)
 	}
 	server.Close()
-	if _, err := ubuntuImage(server.URL + "/"); err != nil {
+	if _, err := linux.download(); err != nil {
 		t.Fatal("downloads again although the image is there:", err)
+	}
+}
+
+// Every system publishes its checksums in another way.
+func TestPublishedSums(t *testing.T) {
+	short, long := strings.Repeat("0a", 32), strings.Repeat("0b", 64)
+	for list, want := range map[string]string{
+		short + " *linux.img":                        short,
+		"ffff  linux.img\n" + long + "  linux.img\n": long,
+		"# linux.img: 5 bytes\nSHA256 (big-linux.img) = " + long + "\nSHA256 (linux.img) = " + short + "\n": short,
+		long + "\n":                  long,
+		long + "  other-linux.img\n": "",
+		"":                           "",
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(list)) }))
+		got, err := system{image: "https://example.com/linux.img", sums: server.URL}.publishedSum()
+		server.Close()
+		if got != want || (err == nil) != (want != "") {
+			t.Errorf("%q: got %q, %v", list, got, err)
+		}
+	}
+}
+
+func TestUnknownSystemIsRefused(t *testing.T) {
+	useTempHome(t)
+	err := (&Machine{Name: "a", System: "windows", User: "me"}).create()
+	if err == nil || !strings.Contains(err.Error(), "debian") {
+		t.Fatal(err)
 	}
 }
 
@@ -209,7 +237,7 @@ func TestDownloadRejectsADamagedImage(t *testing.T) {
 func TestSeedHoldsBothKeys(t *testing.T) {
 	useTempHome(t)
 	m := &Machine{Name: "dev", User: "me"}
-	if err := m.writeSeed(); err != nil {
+	if err := m.writeSeed(""); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(m.path("seed/user-data"))
@@ -590,7 +618,7 @@ func TestDiskIsCopiedOnlyWhenItPays(t *testing.T) {
 }
 
 func TestListeningPorts(t *testing.T) {
-	got := listeningPorts("00000000:0016 0100007F:1F90 3500007F:0035 00000000000000000000000000000000:0BB8 00000000000000000000000001000000:0BB9 0F02000A:0400 ")
+	got := listeningPorts("00000000:0016 00000000:14EB 0100007F:1F90 3500007F:0035 00000000000000000000000000000000:0BB8 00000000000000000000000001000000:0BB9 0F02000A:0400 ")
 	if want := map[int]int{8080: 8080, 3000: 3000, 3001: 3001}; !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}

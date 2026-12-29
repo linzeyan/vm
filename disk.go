@@ -49,6 +49,9 @@ func (m *Machine) growDisk(toGB int) error {
 	return err
 }
 
+// growRoot does what cloud-init does at every start, because it knows where each system has its files.
+const growRoot = "for step in growpart resizefs; do sudo cloud-init single --name $step --frequency always || exit; done"
+
 func (m *Machine) growFileSystem() error {
 	client, err := m.waitForLogin()
 	if err != nil {
@@ -60,7 +63,7 @@ func (m *Machine) growFileSystem() error {
 		return err
 	}
 	defer s.Close()
-	if out, err := s.CombinedOutput("sudo growpart /dev/vda 1 && sudo resize2fs /dev/vda1"); err != nil {
+	if out, err := s.CombinedOutput("sh -c " + quote(growRoot)); err != nil {
 		return fmt.Errorf("the disk is bigger, but Linux uses the rest only after a restart: %w: %s", err, out)
 	}
 	return nil

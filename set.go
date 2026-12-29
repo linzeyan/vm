@@ -54,10 +54,10 @@ func (m *Machine) set(args []string) error {
 	return nil
 }
 
-// smallestDiskGB is enough for the Ubuntu image, which has 3.5 GB.
+// smallestDiskGB is enough for every image, the biggest one has 5 GB.
 const smallestDiskGB = 5
 
-// sizeFlags sets the sizes of m to what args say, and for a new machine also its user and script.
+// sizeFlags sets the sizes of m to what args say, and for a new machine also its system, user and script.
 func (m *Machine) sizeFlags(args []string, leastDiskGB int, script *string) (*flag.FlagSet, error) {
 	flags := flag.NewFlagSet("", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -66,6 +66,7 @@ func (m *Machine) sizeFlags(args []string, leastDiskGB int, script *string) (*fl
 	disk := flags.String("disk", strconv.Itoa(m.DiskGB)+"G", "")
 	if script != nil {
 		flags.StringVar(script, "init", "", "")
+		flags.StringVar(&m.System, "os", m.System, "")
 		flags.StringVar(&m.User, "user", m.User, "")
 	}
 	if flags.Parse(args) != nil {

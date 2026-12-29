@@ -1,9 +1,10 @@
-// Command vm creates and runs Ubuntu virtual machines on Windows from one file, without admin rights.
+// Command vm creates and runs Linux virtual machines on Windows from one file, without admin rights.
 package main
 
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -15,11 +16,12 @@ import (
 
 var version = "0.2.0"
 
-const usage = `vm runs Ubuntu 24.04 machines on Windows.
+const usage = `vm runs Linux machines on Windows.
 
   vm                       open a shell in your only machine
-  vm new [NAME] [--user dev] [--cpu 2] [--mem 2G] [--disk 20G] [--init SCRIPT] [-- CMD...]
-                           create a machine and start it; it is called ubuntu if there is no NAME
+  vm new [NAME] [--os ubuntu] [--user dev] [--cpu 2] [--mem 2G] [--disk 20G] [--init SCRIPT] [-- CMD...]
+                           create a machine and start it; without a NAME it is called like its system,
+                           which is ubuntu, ubuntu26, debian, fedora, arch, alpine, rocky, alma or opensuse
                            SCRIPT is a bash script that sets it up, CMD runs after that
   vm init NAME SCRIPT      run such a script again, or on another machine
   vm ls                    list the machines
@@ -141,7 +143,7 @@ func run(args []string) (int, error) {
 		}
 		return 0, m.set(args[1:])
 	case "new":
-		m := &Machine{Name: "ubuntu", User: defaultUser, CPUs: 2, MemoryMB: 2048, DiskGB: 20}
+		m := &Machine{System: defaultSystem, User: defaultUser, CPUs: 2, MemoryMB: 2048, DiskGB: 20}
 		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 			m.Name, args = args[0], args[1:]
 		}
@@ -150,6 +152,7 @@ func run(args []string) (int, error) {
 		if err != nil {
 			return 1, err
 		}
+		m.Name = cmp.Or(m.Name, m.System)
 		command := flags.Args()
 		if before := len(args) - len(command) - 1; len(command) > 0 && (before < 0 || args[before] != "--") {
 			return 2, errUsage
@@ -287,6 +290,7 @@ func onlyMachine() (*Machine, error) {
 // status is what ls shows of a machine.
 type status struct {
 	Name     string  `json:"name"`
+	System   string  `json:"system"`
 	State    string  `json:"state"`
 	CPUs     int     `json:"cpus"`
 	MemoryMB int     `json:"memoryMB"`
@@ -297,7 +301,7 @@ type status struct {
 }
 
 func (m *Machine) status() status {
-	s := status{Name: m.Name, State: "stopped", CPUs: m.CPUs, MemoryMB: m.MemoryMB, UsedGB: m.diskUsedGB(), DiskGB: m.DiskGB}
+	s := status{Name: m.Name, System: m.System, State: "stopped", CPUs: m.CPUs, MemoryMB: m.MemoryMB, UsedGB: m.diskUsedGB(), DiskGB: m.DiskGB}
 	if m.running() {
 		s.State, s.Drive, s.Resized = "running", m.drive(), m.resized()
 		if m.diskFull() {
@@ -320,9 +324,9 @@ func list() error {
 		return printJSON(all)
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
-	fmt.Fprintln(w, "NAME\tSTATE\tCPU\tMEMORY\tDISK\tDRIVE")
+	fmt.Fprintln(w, "NAME\tSYSTEM\tSTATE\tCPU\tMEMORY\tDISK\tDRIVE")
 	for _, s := range all {
-		fmt.Fprintf(w, "%s\t%s\t%d\t%d MB\t%.1f of %d GB\t%s\n", s.Name, s.State, s.CPUs, s.MemoryMB, s.UsedGB, s.DiskGB, s.Drive)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%d MB\t%.1f of %d GB\t%s\n", s.Name, s.System, s.State, s.CPUs, s.MemoryMB, s.UsedGB, s.DiskGB, s.Drive)
 	}
 	return w.Flush()
 }

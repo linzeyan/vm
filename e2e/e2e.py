@@ -3,7 +3,8 @@
 
 Usage: e2e/e2e.py build/vm.exe           everything, on a new machine that is deleted at the end
        e2e/e2e.py build/vm.exe drive_c   only these functions, on a machine that is kept for the next time
-Everything goes to %TEMP%\\vm-e2e, not to your own machines. The Ubuntu image stays there for the next run.
+       e2e/e2e.py build/vm.exe debian    a new machine with this system instead, which is deleted at the end
+Everything goes to %TEMP%\\vm-e2e, not to your own machines. The images stay there for the next run.
 Needs about 2 GB of free Windows memory. Your own machines can stay on. QEMU is the zip next to vm.exe.
 """
 
@@ -66,9 +67,9 @@ def vm(*args, stdin=b"", timeout=240):
     return r.returncode, r.stdout.decode().replace("\r\n", "\n").strip(), r.stderr.decode().strip()
 
 
-def notices(*args, stdin=b""):
+def notices(*args, stdin=b"", timeout=240):
     """What a program gets from vm --json: the exit code, stdout and the notices."""
-    code, out, err = vm("--json", *args, stdin=stdin)
+    code, out, err = vm("--json", *args, stdin=stdin, timeout=timeout)
     return code, out, [json.loads(line) for line in err.splitlines()]
 
 
@@ -222,10 +223,10 @@ def powershell(script):
     return (r.stdout + r.stderr).decode(errors="replace").replace("\r\n", "\n").strip()
 
 
-def find_drive():
+def find_drive(name=VM):
     global V
     for _ in range(20):
-        if letter := next(m["drive"] for m in json.loads(notices("ls")[1]) if m["name"] == VM):
+        if letter := next(m["drive"] for m in json.loads(notices("ls")[1]) if m["name"] == name):
             V = letter
             return
         time.sleep(0.5)
@@ -526,7 +527,7 @@ for i in $(seq 60); do [ $(($(told) - before)) -gt 3000000 ] && break; sleep 1; 
 sync; echo $i s"""
 
     seen = at_once(12, "ls")
-    check("it is running for everyone who asks at the same time", len(seen) > 5 and all(re.search(rf"{VM} +running", out) for _, out, _ in seen), seen)
+    check("it is running for everyone who asks at the same time", len(seen) > 5 and all(re.search(rf"{VM} +ubuntu +running", out) for _, out, _ in seen), seen)
     for args, why in [(["--disk", "10G"], "only grow"), (["--cpu", "0"], "CPUs"), (["--mem", "4"], "4G"), (["--mem", "100M"], "at least")]:
         code, _, err = vm("set", VM, *args)
         check(f"set {' '.join(args)} is refused", code == 1 and why in err, (code, err))
@@ -540,7 +541,7 @@ sync; echo $i s"""
     code, _, err = vm("stop", VM)
     check(f"stop ({time.time() - t:.0f} s)", code == 0 and qemus() == before - 1, err)
     check(f"it gives the space of deleted files back ({mb} MB to {disk_mb()} MB)", "giving 1." in err and disk_mb() < mb - 1000, err)
-    check("ls shows it stopped", re.search(rf"{VM} +stopped", vm("ls")[1]), vm("ls"))
+    check("ls shows it stopped", re.search(rf"{VM} +ubuntu +stopped", vm("ls")[1]), vm("ls"))
     check("stop twice is fine", vm("stop", VM)[0] == 0)
     code, _, err = vm("set", VM, "--disk", f"{disk + 2}G")
     check("set works while it is off", code == 0 and err == "", err)
@@ -558,7 +559,7 @@ sync; echo $i s"""
     vm("shell", VM, waste)
     mb = disk_mb()
     kill(read(f"{DATA}/machines/{VM}/pid"))
-    check("ls notices a crash", re.search(rf"{VM} +stopped", vm("ls")[1]), vm("ls"))
+    check("ls notices a crash", re.search(rf"{VM} +ubuntu +stopped", vm("ls")[1]), vm("ls"))
     code, out, err = vm("shell", VM, "cat ~/kept; sudo dmesg | awk '/EXT4-fs.*(error|corrupt)/'")
     check("shell starts the machine again after a crash", code == 0 and out == "kept", (out, err))
     check(f"and gives the space back as well ({mb} MB to {disk_mb()} MB)", "giving 1." in err and disk_mb() < mb - 1000, err)
@@ -720,7 +721,84 @@ def new_for_a_program():
     check("new with sizes, an init script and a command, but without names", (code, out.split("\n")) == (4, ["setting up", "oops", "typed", "kept", "1", str(10 << 30), "dev ubuntu"]), (code, out, seen))
     check("and says how far it is", [n["event"] for n in seen if n["event"] != "downloading"] == ["starting", "ready", "init"], seen)
     check("errors of the init script are in its log", "oops" in read(f"{DATA}/machines/ubuntu/init.log"))
-    check("--json rm", notices("rm", "ubuntu", "--yes")[0] == 0 and "ubuntu" not in vm("ls")[1], vm("ls"))
+    check("--json rm", notices("rm", "ubuntu", "--yes")[0] == 0 and "\nubuntu " not in vm("ls")[1], vm("ls"))
+
+
+SYSTEMS = {
+    "ubuntu26": "ubuntu", "debian": "debian", "fedora": "fedora", "arch": "arch", "alpine": "alpine",
+    "rocky": "rocky", "alma": "almalinux", "opensuse": "opensuse-leap",
+}
+
+
+def system(name):
+    """Everything that depends on which Linux it is."""
+    def sh(command):
+        return vm("shell", name, command)[1]
+
+    def windows(program, *args):
+        r = run([f"/mnt/c/Windows/System32/{program}", *args], timeout=60, cwd="/mnt/c")
+        return (r.stdout + r.stderr).decode(errors="replace").strip()
+
+    if os.path.exists(f"{DATA}/machines/{name}/vm.json"):
+        vm("rm", name, "--yes")
+    write(f"{HOME}/shared/from-windows", "hello")
+    write(f"{HOME}/init/system.sh", "echo $BASH_VERSION > ~/bash\n")
+    t = time.time()
+    code, _, seen = notices("new", "--os", name, "--user", USER, "--init", f"{WINDOWS_HOME}\\init\\system.sh", timeout=600)
+    seen = [n for n in seen if n["event"] != "downloading"]
+    check(f"new --os {name} ({time.time() - t:.0f} s)", code == 0 and [n["event"] for n in seen] == ["starting", "ready", "init", "done"], seen)
+    if code:
+        print(read(f"{DATA}/machines/{name}/serial.log")[-3000:], read(f"{DATA}/machines/{name}/helper.log")[-1000:])
+        vm("rm", name, "--yes")
+        return
+    check("ls shows the system", re.search(rf"^{name} +{name} +running", vm("ls")[1], re.M), vm("ls"))
+    out = sh(". /etc/os-release; echo $ID $(id -un) $(id -u) $(id -g) $(sudo id -un) $(uname -n) $SHELL $(nproc)")
+    check("a user of our own with sudo and bash", out == f"{SYSTEMS[name]} {USER} 1000 1000 root {name} /bin/bash 2", out)
+    size = "df -k / | awk 'NR==2 {print int($2 / 1048576)}'"
+    check("the whole disk is used", int(sh(size)) >= 18, sh("df -k /; lsblk"))
+    pages = "sudo gzip -c /proc/kpageflags | gzip -d | od -An -v -t u8 -w8 | awk 'int($1 / 1024) % 2 {n++} END {print int(n / 256)}'"
+    check("Linux tells which memory is free", int(sh(pages) or 0) > 500, vm("shell", name, pages))
+    source = read(f"{SOURCE}/machine.go").split("strings.Fields(`")[1].split("`")[0].split()
+    names = set(sh("cut -d: -f1 /etc/passwd /etc/group").split()) - {USER} - set(source)
+    check("names that are taken are refused", not names, sorted(names))
+    check("the init script runs with bash", re.match(r"\d", sh("cat ~/bash")), sh("cat ~/bash"))
+    sh(f"echo back > {LINUX_HOME}/shared/from-linux")
+    check("/mnt/c", sh(f"cat {LINUX_HOME}/shared/from-windows") == "hello" and read(f"{HOME}/shared/from-linux") == "back\n", sh("mount"))
+    check("Windows programs", sh("cmd.exe /c echo from windows").strip() == "from windows", vm("shell", name, "cmd.exe /c echo from windows; ls -la /usr/local/bin /usr/local/lib"))
+    check("wslpath", sh("wslpath -w /mnt/c/Users") == "C:\\Users", sh("wslpath -w /mnt/c/Users"))
+    needs = "for p in tar gzip; do command -v $p >/dev/null || echo no $p; done; command -v curl wget >/dev/null || echo no curl"
+    check("what VS Code needs for Remote - SSH is there", sh(needs) == "", sh(needs))
+    find_drive(name)
+    path = f"{V}\\home\\{USER}\\v"
+    sh("echo one > ~/v")
+    check(f"drive {V}", (out := windows("cmd.exe", "/c", "type", path)) == "one", out)
+    sh("sleep 1; echo two > ~/v; sleep 1")
+    check("Windows sees a change at once", (out := windows("cmd.exe", "/c", "type", path)) == "two", out)
+    # Rocky has Cockpit, a page to manage it with.
+    own = [p["machine"] for p in json.loads(notices("port", name)[1])]
+    check("no other ports than the system is known for", own == [9090] * (name == "rocky"), own)
+    sh("mkdir ~/www; echo served > ~/www/index.html; setsid python3 -m http.server 18400 --directory ~/www >/dev/null 2>&1 </dev/null &")
+    time.sleep(4)
+    out = windows("curl.exe", "-sS", "--max-time", "10", "http://localhost:18400/")
+    check("ports", out == "served", (out, vm("port", name)))
+    code, _, err = vm("set", name, "--disk", "24G")
+    check("the disk grows while the machine is on", code == 0 and int(sh(size)) >= 21, (code, err, sh("df -k /; lsblk")))
+    t = Terminal("shell", name)
+    t.send("echo [$TERM] $(stty size)\r")
+    check("a terminal", t.expect(r"\[xterm-256color\] 40 100"), repr(t.seen[-600:]))
+    t.send("exit 5\r")
+    check("its exit code", t.code() == 5)
+    time.sleep(35)
+    log = read(f"{DATA}/machines/{name}/helper.log")
+    check("nothing has ended in the background", " ended: " not in log, log)
+    t = time.time()
+    code, _, err = vm("stop", name)
+    check(f"it shuts down by itself ({time.time() - t:.0f} s)", code == 0 and time.time() - t < 17, err)
+    t = time.time()
+    code, _, seen = notices("start", name)
+    check(f"start ({time.time() - t:.0f} s)", code == 0 and [n["event"] for n in seen] == ["starting", "ready"], seen)
+    check("/mnt/c and Windows programs after that", sh(f"cat {LINUX_HOME}/shared/from-windows; echo; cmd.exe /c echo again").split() == ["hello", "again"])
+    vm("rm", name, "--yes")
 
 
 def wait_gone(name):
@@ -781,7 +859,7 @@ def main():
         return
     code, _, err = vm("new", VM)
     check("new refuses a name that is taken", code == 1 and "already exists" in err, err)
-    check("ls shows it running", re.search(rf"{VM} +running +2 +2048 MB", vm("ls")[1]), vm("ls"))
+    check("ls shows it running", re.search(rf"{VM} +ubuntu +running +2 +2048 MB", vm("ls")[1]), vm("ls"))
     check("QEMU outlives the vm command", qemus() == before + 1, qemus())
 
     out = vm("shell", VM, ". /etc/os-release; echo $VERSION_ID $(nproc) $(free -m | awk '/Mem:/{print $2}') $(df -BG / | awk 'NR==2{print $2}') $(id -un) $(hostname) $(sudo id -un)")[1]
@@ -870,6 +948,9 @@ prepare(not parts)
 try:
     if not parts:
         main()
+    elif parts[0] in SYSTEMS:
+        for name in parts:
+            system(name)
     elif vm("start", VM)[0] == 0 or vm("new", VM, "--user", USER)[0] == 0:
         for part in parts:
             globals()[part]()

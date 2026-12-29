@@ -19,7 +19,7 @@ const (
 )
 
 // writeSeed makes the SSH keys and the folder cloud-init reads on the first boot.
-func (m *Machine) writeSeed() error {
+func (m *Machine) writeSeed(first string) error {
 	loginPrivate, loginPublic, err := newKey()
 	if err != nil {
 		return err
@@ -34,8 +34,11 @@ func (m *Machine) writeSeed() error {
 			"shell":               "/bin/bash",
 			"sudo":                "ALL=(ALL) NOPASSWD:ALL",
 			"ssh_authorized_keys": []string{loginPublic},
+			"lock_passwd":         false,
+			"passwd":              "*",
 		}},
 		"ssh_keys": map[string]string{"ed25519_private": hostPrivate, "ed25519_public": hostPublic},
+		"bootcmd":  []string{first},
 	})
 	if err != nil {
 		return err
