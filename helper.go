@@ -1,0 +1,224 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"cmp"
+	_ "embed"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/windows"
+
+	"vm/interop"
+)
+
+var makeSocketFolder = fmt.Sprintf("sudo install -d -o %d /run/vm && rm -f %s", guestUserID, interop.Socket)
+
+const mountC = `
+until [ -x /usr/bin/sshfs ]; do sleep 1; done
+sudo umount -l /mnt/c 2>/dev/null
+sudo mkdir -p /mnt/c
+exec sudo sshfs -f -o passive,sshfs_sync,dir_cache=no,attr_timeout=0,allow_other,uid=1000,gid=1000,umask=022 :/C:/ /mnt/c`
+
+const helperLock = "helper.lock"
+
+//go:embed setup.sh
+var setupScript string
+
+// startHelper leaves this program running in the background, for as long as the machine is on.
+func (m *Machine) startHelper() error {
+	unlock, err := lockFile(m.path(helperLock), 0)
+	if errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	unlock()
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(exe, "helper", m.Name)
+	cmd.Dir = dataDir()
+	return startDetached(cmd, windows.CREATE_NO_WINDOW, m.path("helper.log"))
+}
+
+// startDetached starts a program that goes on when this terminal is closed.
+func startDetached(cmd *exec.Cmd, console uint32, logPath string) error {
+	log, err := os.Create(logPath)
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	cmd.Stdout, cmd.Stderr = log, log
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: console}
+	return cmd.Start()
+}
+
+// help is what the background process does: it keeps C:\ mounted in the machine and runs Windows programs for it.
+func (m *Machine) help() error {
+	unlock, err := lockFile(m.path(helperLock), 0)
+	if errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	heedCtrlC()
+	go m.goOnAfterDiskFull()
+	go keepUpdated()
+	d := &drive{machine: m, files: guestFiles{used: make(chan string, 1000)}}
+	for {
+		for ; m.running(); time.Sleep(500 * time.Millisecond) {
+			now, err := openMachine(m.Name)
+			if err != nil {
+				return err
+			}
+			client, err := now.dial()
+			if err != nil {
+				continue
+			}
+			err = now.serve(client, d)
+			client.Close()
+			logEnd("the connection", err)
+		}
+		d.unmount()
+		if !m.running() {
+			return nil
+		}
+	}
+}
+
+// heedCtrlC undoes a setting that is passed on to every program we start: with it Ctrl+C does nothing.
+func heedCtrlC() {
+	windows.NewLazySystemDLL("kernel32.dll").NewProc("SetConsoleCtrlHandler").Call(0, 0)
+}
+
+func (m *Machine) serve(client *ssh.Client, d *drive) error {
+	s, err := client.NewSession()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	if out, err := s.CombinedOutput(makeSocketFolder); err != nil {
+		return fmt.Errorf("%w: %s", err, out)
+	}
+	l, err := client.ListenUnix(interop.Socket)
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	go serveRuns(l)
+	go func() {
+		if err := d.connected(client); err != nil {
+			logEnd("mounting the drive", err)
+		}
+	}()
+	go func() { logEnd("following changes", d.followChanges(client)) }()
+	go func() { logEnd("returning memory", m.returnMemory(client)) }()
+	go func() { logEnd("forwarding ports", m.forwardPorts(client)) }()
+	return shareC(client)
+}
+
+func logEnd(what string, err error) {
+	fmt.Fprintf(os.Stderr, "%s %s ended: %v\n", time.Now().Format(time.DateTime), what, err)
+}
+
+// lastAnswer is when a script of ask gave its last answer. While QEMU stands still there are none.
+var lastAnswer atomic.Pointer[time.Time]
+
+// ask starts a script in the machine that answers every line it gets with one line.
+func ask(client *ssh.Client, script string) (func(line string) (string, error), error) {
+	s, err := client.NewSession()
+	if err != nil {
+		return nil, err
+	}
+	in, err := s.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	out, err := s.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	s.Stderr = os.Stderr
+	answers := bufio.NewScanner(out)
+	return func(line string) (string, error) {
+		if _, err := fmt.Fprintln(in, line); err != nil {
+			return "", err
+		}
+		if !answers.Scan() {
+			return "", cmp.Or(answers.Err(), io.EOF)
+		}
+		lastAnswer.Store(new(time.Now()))
+		return answers.Text(), nil
+	}, s.Start("sh -c " + quote(script))
+}
+
+// executable is the way out of an SFTP server, which writes every packet at once. It adds to the attributes of a file that it
+// can be executed.
+type executable struct{ io.WriteCloser }
+
+func (e executable) Write(b []byte) (int, error) {
+	const attrs, mode = 105, 24 // SSH_FXP_ATTRS, and the last byte of the mode: behind length, type, id, flags and size
+	if b[4] == attrs {
+		b = bytes.Clone(b)
+		b[mode] |= 0o111
+	}
+	return e.WriteCloser.Write(b)
+}
+
+// shareC mounts C:\ at /mnt/c and returns when the mount ends. The files go through the SSH connection, no port is opened.
+func shareC(client *ssh.Client) error {
+	s, err := client.NewSession()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	in, err := s.StdinPipe()
+	if err != nil {
+		return err
+	}
+	out, err := s.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	s.Stderr = os.Stderr
+	if err := s.Start("sh -c " + quote(mountC)); err != nil {
+		return err
+	}
+	server, err := sftp.NewServer(struct {
+		io.Reader
+		io.WriteCloser
+	}{out, executable{in}})
+	if err != nil {
+		return err
+	}
+	return errors.Join(server.Serve(), s.Wait())
+}
+
+// setUp installs what the machine needs to work with Windows, and waits until C:\ is there.
+func setUp(client *ssh.Client) error {
+	s, err := client.NewSession()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	s.Stdin = bytes.NewReader(vmRun)
+	if out, err := s.CombinedOutput("bash -c " + quote("run="+installedVMRun()+"\n"+setupScript)); err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}

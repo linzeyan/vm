@@ -1,0 +1,426 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/windows"
+)
+
+// Machine is one virtual machine. Everything it owns is in its own folder.
+type Machine struct {
+	Name     string `json:"-"`
+	User     string `json:"user"`
+	CPUs     int    `json:"cpus"`
+	MemoryMB int    `json:"memoryMB"`
+	DiskGB   int    `json:"diskGB"`
+	SSHPort  int    `json:"sshPort"`
+	Drive    string `json:"drive"`
+
+	Ports map[int]int `json:"ports,omitzero"` // Windows to machine, only what the user added
+}
+
+const settingsFile = "vm.json"
+
+var (
+	validName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
+	reserved  = regexp.MustCompile(`^(con|prn|aux|nul|com[0-9]|lpt[0-9])$`)
+	validUser = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+)
+
+const defaultUser = "dev"
+
+// systemNames are the users and groups that Ubuntu has already.
+var systemNames = strings.Fields(`_apt _ssh adm admin audio backup bin cdrom daemon dhcpcd dialout dip disk fax floppy games
+	input irc kmem kvm list lp lxd mail man messagebus netdev news nobody nogroup operator plugdev pollinate proxy render root
+	sasl sgx shadow src sshd staff sudo sync sys systemd-journal systemd-network systemd-resolve systemd-timesync tape tty users
+	utmp uucp video voice www-data`)
+
+func (m *Machine) path(name string) string {
+	return filepath.Join(dataDir(), "machines", m.Name, name)
+}
+
+func checkName(name string) error {
+	if !validName.MatchString(name) || reserved.MatchString(name) {
+		return fmt.Errorf("%q cannot be a machine name: use a-z, 0-9 and -, at most 32 characters", name)
+	}
+	return nil
+}
+
+func checkUser(name string) error {
+	if !validUser.MatchString(name) {
+		return fmt.Errorf("%q cannot be a user name: use a-z, 0-9, _ and -, at most 32 characters, and begin with a letter", name)
+	}
+	if slices.Contains(systemNames, name) {
+		return problemf("user", "%q cannot be the user name, Ubuntu uses it itself", name)
+	}
+	return nil
+}
+
+func openMachine(name string) (*Machine, error) {
+	if err := checkName(name); err != nil {
+		return nil, err
+	}
+	m := &Machine{Name: name}
+	err := m.load()
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, problemf("missing", "there is no machine called %s", name)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// checkFolder makes sure that this program can talk to QEMU, which listens at a socket in the folder.
+func (m *Machine) checkFolder() error {
+	const longest = 107 // Windows takes no more for a socket.
+	if socket := m.path(qmpSocket); len(socket) > longest {
+		return fmt.Errorf("%s is too long, %d bytes instead of at most %d: use a shorter name for the machine or for XDG_DATA_HOME", socket, len(socket), longest)
+	}
+	return nil
+}
+
+func (m *Machine) load() error {
+	b, err := os.ReadFile(m.path(settingsFile))
+	if err != nil {
+		return err
+	}
+	saved := Machine{Name: m.Name, User: defaultUser}
+	if err := json.Unmarshal(b, &saved); err != nil {
+		return fmt.Errorf("%s: %w", m.path(settingsFile), err)
+	}
+	*m = saved
+	return nil
+}
+
+func machines() ([]*Machine, error) {
+	files, err := filepath.Glob(filepath.Join(dataDir(), "machines", "*", settingsFile))
+	if err != nil {
+		return nil, err
+	}
+	all := make([]*Machine, 0, len(files))
+	for _, f := range files {
+		m, err := openMachine(filepath.Base(filepath.Dir(f)))
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, m)
+	}
+	return all, nil
+}
+
+func (m *Machine) save() error {
+	b, err := json.Marshal(m, jsontext.WithIndent("  "))
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(m.path(settingsFile), b, 0o600)
+}
+
+func (m *Machine) create() error {
+	if err := cmp.Or(checkName(m.Name), checkUser(m.User), m.checkFolder()); err != nil {
+		return err
+	}
+	if _, err := needQEMU(); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(m.path(""), 0o700); err != nil {
+		return err
+	}
+	unlock, err := m.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if _, err := os.Stat(m.path(settingsFile)); err == nil {
+		return problemf("exists", "%s already exists, use another name: vm new NAME", m.Name)
+	}
+
+	image, err := ubuntuImage(imageBase)
+	if err != nil {
+		return problemf("download", "%w", err)
+	}
+	if err := copyFile(image, m.path(diskFile)); err != nil {
+		return err
+	}
+	if err := m.growDisk(m.DiskGB); err != nil {
+		return err
+	}
+	if err := m.writeSeed(); err != nil {
+		return err
+	}
+	if m.Drive, err = newDrive(); err != nil {
+		return err
+	}
+	return m.save()
+}
+
+// start boots the machine if it is off, and returns a connection when it is ready for use.
+func (m *Machine) start() (*ssh.Client, error) {
+	begin := time.Now()
+	booted, err := m.powerOn()
+	if err != nil {
+		return nil, err
+	}
+	if booted {
+		note := ""
+		if m.emulated() {
+			note = " without hardware virtualization, this will be slow"
+		}
+		tell("starting", "starting %s%s", m.Name, note)
+	}
+	client, err := m.waitForLogin()
+	for tries := 0; errors.Is(err, errCPUsHang) && tries < 3; tries++ {
+		if err = m.restartHung(); err == nil {
+			client, err = m.waitForLogin()
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := setUp(client); err != nil {
+		tell("warning", "%s cannot use C:\\ and Windows programs: %v", m.Name, err)
+	}
+	if booted {
+		tell("ready", "%s is ready after %.0f s", m.Name, time.Since(begin).Seconds())
+	}
+	return client, nil
+}
+
+func (m *Machine) powerOn() (booted bool, err error) {
+	unlock, err := m.lock()
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	if m.running() {
+		return false, m.startHelper()
+	}
+	qemu, err := needQEMU()
+	if err != nil {
+		return false, err
+	}
+	m.compactOrWarn()
+	if !portFree(m.SSHPort) {
+		if m.SSHPort, err = freePort(); err != nil {
+			return false, err
+		}
+		if err := m.save(); err != nil {
+			return false, err
+		}
+	}
+	if err := writeSSHConfig(); err != nil {
+		tell("warning", "ssh and VS Code cannot find the machine: %v", err)
+	}
+	if err := m.launch(qemu); err != nil {
+		return false, err
+	}
+	return true, m.startHelper()
+}
+
+func (m *Machine) waitForLogin() (*ssh.Client, error) {
+	limit := 3 * time.Minute
+	if m.emulated() {
+		limit = 15 * time.Minute
+	}
+	var last error
+	alive := time.Now()
+	for begin := time.Now(); time.Since(begin) < limit; time.Sleep(500 * time.Millisecond) {
+		client, err := m.dial()
+		if err == nil {
+			return client, nil
+		}
+		last = err
+		if !m.running() {
+			return nil, m.memoryOr(problemf("interrupted", "%s stopped while starting: %s", m.Name, m.qemuLog()))
+		}
+		if m.diskFull() {
+			return nil, problemf("disk full", "%s cannot write to its disk file and waits: make space on the disk of Windows and it goes on", m.Name)
+		}
+		if m.emulated() || !m.waitsForCPU() {
+			alive = time.Now()
+		}
+		if time.Since(alive) > 10*time.Second {
+			return nil, errCPUsHang
+		}
+	}
+	return nil, fmt.Errorf("%s is running but does not accept logins (%w), see %s", m.Name, last, m.path("serial.log"))
+}
+
+var errCPUsHang = errors.New("the other CPUs of the machine do not start")
+
+// waitsForCPU tells whether Linux is starting its other CPUs. That takes a moment, but rarely it never ends.
+func (m *Machine) waitsForCPU() bool {
+	b, _ := os.ReadFile(m.path("serial.log"))
+	return bytes.HasSuffix(bytes.TrimSpace(b), []byte("Booting SMP configuration:"))
+}
+
+func (m *Machine) restartHung() error {
+	unlock, err := m.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if m.running() && !m.waitsForCPU() {
+		return nil
+	}
+	tell("hangs", "%s hangs, starting it again", m.Name)
+	if m.running() {
+		if err := m.powerOff(true); err != nil {
+			return err
+		}
+	}
+	qemu, err := needQEMU()
+	if err != nil {
+		return err
+	}
+	if err := m.launch(qemu); err != nil {
+		return err
+	}
+	return m.startHelper()
+}
+
+func (m *Machine) stop(force bool) error {
+	unlock, err := m.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if !m.running() {
+		return nil
+	}
+	if err := m.powerOff(force); err != nil || force {
+		return err
+	}
+	m.compactOrWarn()
+	return nil
+}
+
+func (m *Machine) remove() error {
+	unlock, err := m.lock()
+	if err != nil {
+		return err
+	}
+	if m.running() {
+		if err := m.powerOff(true); err != nil {
+			unlock()
+			return err
+		}
+	}
+	err = retry(func() error { return os.Remove(m.path(settingsFile)) })
+	unlock()
+	if err != nil {
+		return err
+	}
+	if err := writeSSHConfig(); err != nil {
+		return err
+	}
+	return retry(func() error { return os.RemoveAll(m.path("")) })
+}
+
+// lock keeps other vm commands away from the machine, and reads what they changed before.
+func (m *Machine) lock() (func(), error) {
+	unlock, err := lockFile(m.path("lock"), time.Second)
+	if errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		tell("waiting", "waiting for another vm command that is busy with %s", m.Name)
+		unlock, err = lockFile(m.path("lock"), 30*time.Minute)
+	}
+	if errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		return nil, problemf("busy", "another vm command is busy with %s", m.Name)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := m.load(); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
+}
+
+// lockFile waits until no other process holds path. Windows drops the lock when the process ends.
+func lockFile(path string, wait time.Duration) (func(), error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	for begin := time.Now(); ; time.Sleep(100 * time.Millisecond) {
+		h, err := windows.CreateFile(name, windows.GENERIC_WRITE, 0, nil, windows.OPEN_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL, 0)
+		if err == nil {
+			return func() { windows.CloseHandle(h) }, nil
+		}
+		if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) || time.Since(begin) > wait {
+			return nil, &fs.PathError{Op: "lock", Path: path, Err: err}
+		}
+	}
+}
+
+// retry gives virus scanners and exiting processes time to let go of a file.
+func retry(f func() error) error {
+	var err error
+	for range 40 {
+		if err = f(); err == nil {
+			return nil
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return err
+}
+
+func freePort() (int, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port, nil
+}
+
+func portFree(port int) bool {
+	if port == 0 {
+		return false
+	}
+	l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		return false
+	}
+	return l.Close() == nil
+}
+
+func copyFile(from, to string) error {
+	in, err := os.Open(from)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(to)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+func (m *Machine) qemuLog() string {
+	b, _ := os.ReadFile(m.path("qemu.log"))
+	return strings.TrimSpace(string(b))
+}

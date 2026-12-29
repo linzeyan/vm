@@ -1,0 +1,328 @@
+// Command vm creates and runs Ubuntu virtual machines on Windows from one file, without admin rights.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strings"
+	"text/tabwriter"
+)
+
+var version = "0.1.0"
+
+const usage = `vm runs Ubuntu 24.04 machines on Windows.
+
+  vm                       open a shell in your only machine
+  vm new [NAME] [--user dev] [--cpu 2] [--mem 2G] [--disk 20G] [--init SCRIPT] [-- CMD...]
+                           create a machine and start it; it is called ubuntu if there is no NAME
+                           SCRIPT is a bash script that sets it up, CMD runs after that
+  vm init NAME SCRIPT      run such a script again, or on another machine
+  vm ls                    list the machines
+  vm shell NAME [CMD...]   open a shell, or run one command; starts the machine if needed
+  vm run NAME CMD...       run a command only if the machine is on
+  vm start NAME
+  vm stop NAME [--force]   --force cuts the power
+  vm set NAME [--cpu 4] [--mem 4G] [--disk 40G]
+                           change the size; a disk can only grow
+  vm port NAME             show the ports of the machine that Windows reaches at localhost, all of them by itself
+  vm port NAME 8080:80     let localhost:8080 lead to port 80 as well; undo it with: vm port NAME 8080 --remove
+  vm rm NAME [--yes]       delete a machine and everything in it
+  vm qemu                  show which QEMU runs the machines
+  vm qemu download|PATH    download it, or use the one in a folder that you have
+  vm update [on|off]       install a newer version now, or change whether that happens by itself
+  vm version
+
+  vm --json COMMAND...     for programs: ls, port, qemu and version print JSON, and every line on stderr is a JSON object
+`
+
+var errUsage = errors.New("usage")
+
+func main() {
+	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "--json" {
+		asJSON, args = true, args[1:]
+	}
+	code, err := run(args)
+	switch {
+	case errors.Is(err, errUsage) && !asJSON:
+		fmt.Fprint(os.Stderr, usage)
+		code = 2
+	case errors.Is(err, errUsage):
+		tellError(err)
+		code = 2
+	case err != nil:
+		tellError(err)
+		code = max(code, 1)
+		if len(os.Args) == 1 && aloneInConsole() {
+			fmt.Fprint(os.Stderr, "\nPress Enter to close this window. ")
+			bufio.NewReader(os.Stdin).ReadString('\n')
+		}
+	}
+	os.Exit(code)
+}
+
+func run(args []string) (int, error) {
+	if len(args) == 0 {
+		m, err := onlyMachine()
+		if err != nil {
+			if _, qemuErr := needQEMU(); qemuErr != nil {
+				return 1, qemuErr
+			}
+			return 1, err
+		}
+		return enter(m, nil)
+	}
+	command, args := args[0], args[1:]
+	switch command {
+	case "help", "-h", "--help", "/?":
+		fmt.Print(usage)
+		return 0, nil
+	case "ls":
+		if len(args) != 0 {
+			return 2, errUsage
+		}
+		return 0, list()
+	case "version":
+		if len(args) != 0 {
+			return 2, errUsage
+		}
+		if asJSON {
+			return 0, printJSON(struct {
+				Version string `json:"version"`
+			}{version})
+		}
+		fmt.Println(version)
+		return 0, nil
+	case "update":
+		return 0, updateCommand(args)
+	case "qemu":
+		return 0, showQEMU(args)
+	case "shell":
+		if len(args) == 0 {
+			return 2, errUsage
+		}
+		m, err := openMachine(args[0])
+		if err != nil {
+			return 1, err
+		}
+		return enter(m, args[1:])
+	case "run":
+		if len(args) < 2 {
+			return 2, errUsage
+		}
+		m, err := openMachine(args[0])
+		if err != nil {
+			return 1, err
+		}
+		if !m.running() {
+			return 1, problemf("off", "%s is off", m.Name)
+		}
+		client, err := m.waitForLogin()
+		if err != nil {
+			return 1, err
+		}
+		defer client.Close()
+		return m.shell(client, commandLine(args[1:]), os.Stdin, os.Stdout)
+	case "set", "port":
+		if len(args) == 0 {
+			return 2, errUsage
+		}
+		m, err := openMachine(args[0])
+		if err != nil {
+			return 1, err
+		}
+		if command == "port" {
+			return 0, m.port(args[1:])
+		}
+		return 0, m.set(args[1:])
+	case "new":
+		m := &Machine{Name: "ubuntu", User: defaultUser, CPUs: 2, MemoryMB: 2048, DiskGB: 20}
+		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+			m.Name, args = args[0], args[1:]
+		}
+		var path string
+		flags, err := m.sizeFlags(args, smallestDiskGB, &path)
+		if err != nil {
+			return 1, err
+		}
+		command := flags.Args()
+		if before := len(args) - len(command) - 1; len(command) > 0 && (before < 0 || args[before] != "--") {
+			return 2, errUsage
+		}
+		var script *initScript
+		if path != "" {
+			if script, err = readInitScript(path); err != nil {
+				return 1, err
+			}
+		}
+		if err := m.create(); err != nil {
+			return 1, err
+		}
+		return startAndInit(m, script, command)
+	case "init":
+		if len(args) != 2 {
+			return 2, errUsage
+		}
+		script, err := readInitScript(args[1])
+		if err != nil {
+			return 1, err
+		}
+		m, err := openMachine(args[0])
+		if err != nil {
+			return 1, err
+		}
+		return startAndInit(m, script, nil)
+	}
+
+	args, force := takeFlag(args, "--force", command == "stop")
+	args, yes := takeFlag(args, "--yes", command == "rm")
+	if len(args) != 1 {
+		return 2, errUsage
+	}
+	m, err := openMachine(args[0])
+	if err != nil {
+		return 1, err
+	}
+	switch command {
+	case "start":
+		client, err := m.start()
+		if err != nil {
+			return 1, err
+		}
+		return 0, client.Close()
+	case "helper":
+		return 0, m.help()
+	case "stop":
+		return 0, m.stop(force)
+	case "rm":
+		if !yes && !confirm(fmt.Sprintf("Delete %s and everything in it?", m.Name)) {
+			return 1, errors.New("nothing deleted")
+		}
+		return 0, m.remove()
+	}
+	return 2, errUsage
+}
+
+func takeFlag(args []string, flag string, allowed bool) ([]string, bool) {
+	if i := slices.Index(args, flag); allowed && i >= 0 {
+		return slices.Concat(args[:i], args[i+1:]), true
+	}
+	return args, false
+}
+
+func confirm(question string) bool {
+	fmt.Fprint(os.Stderr, question, " [y/N] ")
+	answer, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	return strings.EqualFold(strings.TrimSpace(answer), "y")
+}
+
+func enter(m *Machine, command []string) (int, error) {
+	client, err := m.start()
+	if err != nil {
+		return 1, err
+	}
+	defer client.Close()
+	return m.shell(client, commandLine(command), os.Stdin, os.Stdout)
+}
+
+// startAndInit starts the machine and runs the script in it, if there is one, and then the command.
+func startAndInit(m *Machine, script *initScript, command []string) (int, error) {
+	client, err := m.start()
+	if err != nil {
+		return 1, err
+	}
+	defer client.Close()
+	if script != nil {
+		input, output := os.Stdin, io.Writer(os.Stdout)
+		if len(command) > 0 {
+			input = nil
+		}
+		if asJSON {
+			output = crlf{os.Stdout}
+		}
+		if err := m.runInit(client, script, input, output); err != nil {
+			return 1, err
+		}
+	}
+	if len(command) > 0 {
+		return m.shell(client, commandLine(command), os.Stdin, os.Stdout)
+	}
+	tell("done", "open a shell with: vm shell %s", m.Name)
+	return 0, nil
+}
+
+// crlf ends lines as a terminal needs it.
+type crlf struct{ io.Writer }
+
+func (w crlf) Write(b []byte) (int, error) {
+	if _, err := w.Writer.Write(bytes.ReplaceAll(b, []byte("\n"), []byte("\r\n"))); err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
+
+func onlyMachine() (*Machine, error) {
+	all, err := machines()
+	if err != nil {
+		return nil, err
+	}
+	switch len(all) {
+	case 0:
+		return nil, errors.New("there is no machine yet, create one with: vm new")
+	case 1:
+		return all[0], nil
+	}
+	var names []string
+	for _, m := range all {
+		names = append(names, m.Name)
+	}
+	return nil, fmt.Errorf("which one? vm shell %s", strings.Join(names, "|"))
+}
+
+// status is what ls shows of a machine.
+type status struct {
+	Name     string  `json:"name"`
+	State    string  `json:"state"`
+	CPUs     int     `json:"cpus"`
+	MemoryMB int     `json:"memoryMB"`
+	UsedGB   float64 `json:"usedGB"`
+	DiskGB   int     `json:"diskGB"`
+	Drive    string  `json:"drive"`
+	Resized  bool    `json:"resized"` // it has the new CPUs or memory only when it starts again
+}
+
+func (m *Machine) status() status {
+	s := status{Name: m.Name, State: "stopped", CPUs: m.CPUs, MemoryMB: m.MemoryMB, UsedGB: m.diskUsedGB(), DiskGB: m.DiskGB}
+	if m.running() {
+		s.State, s.Drive, s.Resized = "running", m.drive(), m.resized()
+		if m.diskFull() {
+			s.State = "waiting for disk space"
+		}
+	}
+	return s
+}
+
+func list() error {
+	machines, err := machines()
+	if err != nil {
+		return err
+	}
+	all := make([]status, 0, len(machines))
+	for _, m := range machines {
+		all = append(all, m.status())
+	}
+	if asJSON {
+		return printJSON(all)
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
+	fmt.Fprintln(w, "NAME\tSTATE\tCPU\tMEMORY\tDISK\tDRIVE")
+	for _, s := range all {
+		fmt.Fprintf(w, "%s\t%s\t%d\t%d MB\t%.1f of %d GB\t%s\n", s.Name, s.State, s.CPUs, s.MemoryMB, s.UsedGB, s.DiskGB, s.Drive)
+	}
+	return w.Flush()
+}

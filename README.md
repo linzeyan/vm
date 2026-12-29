@@ -1,0 +1,195 @@
+# vm
+
+一個 `vm.exe`，在 Windows 上建立和使用 Ubuntu 24.04 虛擬機。不用安裝、不用管理員權限。需要 x64 處理器：在 ARM 的 Windows 上，[QEMU 一開機就會結束](https://github.com/linzeyan/qemu-msys2)。
+
+從[最新的發行版](https://github.com/linzeyan/vm/releases/latest)下載 `vm-<版本>-windows-amd64.zip`，解開就能用。第一次用時會問 [QEMU](#qemu) 要從哪裡來。
+
+## 用法
+
+```
+vm new                   建立一台 ubuntu 並開機，第一次會下載 Ubuntu（約 240 MB）
+vm new dev               同上，名稱自己取；已經有 ubuntu 時就要自己取
+vm new dev --user me     使用者名稱也自己取
+vm                       進入 shell（只有一台時）
+vm shell dev             進入指定的那台，沒開機會先開
+vm shell dev "ls | wc"   執行一行指令，結束代碼會傳回來
+vm run dev "ls | wc"     同上，但沒開機就不執行，也不會去開它
+vm ls                    列出所有 VM
+vm new dev --init a.sh   建立後執行 a.sh 來設定環境，見下面的「初始化腳本」
+vm new dev --cpu 4 --mem 4G --disk 40G     建立時就指定規格，可以只寫其中一項
+vm init dev a.sh         再跑一次，或在別台 VM 上跑
+vm start dev
+vm stop dev              正常關機；--force 直接斷電
+vm set dev --cpu 4 --mem 4G --disk 40G     調整規格，可以只寫其中一項
+vm port dev              看 VM 有哪些 port 在 Windows 的 localhost 用得到
+vm rm dev                刪除 VM 和裡面所有的檔案；--yes 不詢問
+vm qemu                  看現在用哪一份 QEMU，也可以下載或換一份
+vm update                更新 vm.exe；vm update off 關掉自動更新，on 再打開
+vm version
+```
+
+- 每台預設 2 vCPU、2 GB 記憶體、20 GB 硬碟。硬碟檔只佔實際用量。
+- CPU 和記憶體改完要重開 VM。硬碟馬上變大，但只能加大，不能縮小。
+- 使用者名稱預設 `dev`，`sudo` 不用密碼。VM 名稱和使用者名稱建立後不能改。
+- 關掉終端機視窗，VM 會繼續跑，要用 `vm stop` 關機。
+- VM 裡的 `/mnt/c` 就是 Windows 的 `C:\`，權限跟你的 Windows 帳號一樣。
+- Windows 的 `V:` 就是 VM 的硬碟，`V:\home\<使用者名稱>` 是家目錄。第二台用 `W:`，以此類推，`vm ls` 看得到。
+- 指令只有一個參數時照原樣交給 shell，可以用 `|`、`$HOME`；有多個參數時，每個參數都當成純文字。
+
+## QEMU
+
+虛擬機由 [QEMU](https://www.qemu.org/) 執行，它不在 `vm.exe` 裡。第一次需要時會跳出視窗，選「下載」（約 48 MB，解開後約 140 MB）或「設定路徑」（用你已經有的）。也可以用指令：
+
+```
+vm qemu download                 下載並記住，之後換版本時自動下載新的
+vm qemu C:\tools\qemu            用這個資料夾裡的 QEMU，要有 qemu-system-x86_64.exe 和 qemu-img.exe
+vm qemu qemu-11.2.0-1-windows-amd64.zip     用從發行版下載的檔案
+```
+
+先把 `qemu-11.2.0-1-windows-amd64.zip` 放在 `vm.exe` 旁邊的話，會直接用它，不會再問。
+
+在腳本裡或由其他程式執行時不會跳視窗，只會回報錯誤。
+
+## 更新
+
+`vm.exe` 會自己更新：有 VM 開著時，開機 1 分鐘後檢查一次，之後每天一次。下載的檔案會核對 SHA-256。開著的 VM 不受影響，下一個指令開始用新版。放在不能寫入的資料夾時不會更新，原因寫在 `helper.log`。
+
+## 從 Windows 用 VM 的檔案
+
+開機後幾秒，檔案總管就會出現「VM 的名稱 (V:)」。用的是你在 VM 裡的帳號的權限，不能改的檔案會顯示成唯讀。
+
+- 超過 50 MB 的檔案讀不出來，這是 Windows 的限制。在 VM 裡用 `cp` 複製到 `/mnt/c`。
+- 檔名有 `?`、`:` 這類 Windows 不允許的字元時，`V:` 裡看不到。
+- VM 裡改過的檔案，Windows 大約 1 秒內看得到，開著的檔案總管視窗也會自己更新。例外：Windows 剛找過、當時還不存在的檔案，最多要等 60 秒。
+- 檔案總管顯示的剩餘空間是 VM 的硬碟，不是 C 槽。VM 的硬碟檔放在 C 槽，會用到多少就長多大，所以 C 槽也要留空間。
+- 適合看檔案、改設定、複製東西。大量小檔案很慢（讀 200 個約 3 秒），專案用 VS Code 的 Remote - SSH 開。
+
+## 連到 VM 裡的服務
+
+VM 裡的程式一開始監聽某個 port，Windows 的 `localhost` 同一個 port 就連得到，大約晚 1 秒，不用設定。只限 TCP，只開在本機，別台電腦連不到。
+
+```
+vm port dev                  列出目前轉發的 port
+vm port dev 8080:80          localhost:8080 也連到 VM 的 80，會記住
+vm port dev 8080 --remove    取消
+```
+
+port 已經被 Windows 的程式（包含 WSL）用掉時不會去搶，`vm port` 會標出來，改用上面的方式換一個號碼。
+
+## 硬碟和記憶體怎麼還給 Windows
+
+- 硬碟：VM 裡刪掉檔案後，`disk.qcow2` 裡的空間會留著重複使用。關機或開機時，如果有 1 GB 以上（而且超過使用量的 1/5）沒在用，就重做一份較小的硬碟檔。這時 C 槽要有放得下新檔的空間，做完舊檔就刪掉。
+- 記憶體：VM 閒置時，程式結束後空出來的記憶體在 1–2 分鐘內還給 Windows；檔案快取要閒置約 5 分鐘以上。工作管理員裡「已認可」的數字不會變少。
+- C 槽滿了的時候，VM 會停住，資料不會壞，`vm ls` 顯示 `waiting for disk space`。清出空間後它會自己繼續。
+
+## 初始化腳本
+
+一般的 bash 腳本，用你在 VM 裡的帳號執行，需要 root 的地方寫 `sudo`。例如：
+
+```bash
+set -e
+sudo apt-get update
+sudo apt-get install -y git build-essential
+cp gitconfig ~/.gitconfig        # 和腳本放在同一個資料夾的檔案
+```
+
+要把 shell 從 bash 換成別的，也寫在這裡：
+
+```bash
+sudo apt-get install -y zsh
+sudo chsh -s /usr/bin/zsh "$USER"
+```
+
+- 腳本在 C 槽時，會在它所在的資料夾執行，可以直接用旁邊的檔案。
+- 腳本失敗時 VM 會留著，輸出存在 `init.log`。修好後用 `vm init` 重跑，所以腳本最好寫成可以重複執行。
+
+## 在 VM 裡執行 Windows 程式
+
+```
+powershell.exe                              這四個可以直接打：powershell.exe、cmd.exe、explorer.exe、clip.exe
+/mnt/c/Windows/System32/ipconfig.exe        其他的寫完整路徑
+cmd.exe /c type /mnt/c/temp/a.txt           /mnt/c 開頭的參數會自動換成 C:\...
+/mnt/c/Windows/notepad.exe "$(wslpath -w ~/a.txt)"         VM 裡的檔案要自己轉換路徑，或用相對路徑
+explorer.exe .                              用檔案總管開目前的資料夾
+code .                                      用 Windows 的 VS Code 開 VM 裡的資料夾
+wslpath -w .                                轉換路徑，-u 是反方向
+```
+
+- 輸入、輸出、結束代碼、Ctrl+C 都跟一般指令一樣，中文輸出是 UTF-8。
+- 放在 VM 硬碟裡的 `.exe` 也能執行，要先 `chmod +x`，檔案不能超過 50 MB。
+- Windows 進不去目前的資料夾時（例如名稱有 `:`），程式會在 `C:\Windows` 執行。
+- 沒有把 Windows 的 PATH 加進來，等於 WSL 設了 `appendWindowsPath = false`。
+- 這代表 VM 裡的程式能用你的帳號在 Windows 上執行任何東西，跟 WSL 相同。不信任的程式不要在 VM 裡跑。
+
+## VS Code 和 ssh
+
+每台 VM 都可以用 `ssh vm-<名稱>` 連線，例如 `ssh vm-dev`。VS Code 要先裝 Remote - SSH 擴充套件，再選 Connect to Host → `vm-dev`。VM 要先開機。
+
+設定寫在 `~\.local\share\vm\ssh_config`，並在你的 `~\.ssh\config` 最前面加一行 `Include`，其他內容不動。
+
+## 給其他程式用
+
+指令最前面加 `--json`，例如 `vm --json ls`。`ls` 和 `port` 在 stdout 輸出 JSON；stderr 每一行是一個 JSON 物件，回報進度和錯誤。[VDITerm](https://github.com/linzeyan/VDITerm) 的虛擬機功能就是這樣用的。
+
+`vm --json ls` 是陣列，每台一個物件：`name`、`state`（`stopped`、`running`、`waiting for disk space`）、`cpus`、`memoryMB`、`usedGB`、`diskGB`、`drive`（沒掛上就是空字串）、`resized`（CPU 或記憶體改了，下次開機才生效）。
+
+`vm --json port NAME` 也是陣列：`windows`、`machine`、`problem`（空字串代表能用）、`added`（使用者自己加的，可以移除；其他的會跟著 VM 裡的程式出現和消失）。
+
+`vm --json version` 是 `{"version":"0.1.0"}`。
+
+`vm --json qemu` 是 `{"path":"…"}`，沒有 QEMU 就是空字串，不會下載。`vm --json qemu download` 和 `vm --json qemu PATH` 做完後印出同樣的物件。
+
+stderr 每行一個物件：`event`、`text`（英文說明）。`downloading` 另有 `code`（`qemu`、`ubuntu`、`vm`），開始時有 `text`，之後是 `percent`。`error` 另有 `code`。
+
+| `event` | 意思 |
+|---|---|
+| `downloading`、`starting`、`hangs`、`init`、`compacting`、`waiting` | 正在做什麼。`waiting` 是在等別的 vm 指令 |
+| `ready`、`done`、`resized`、`off` | 做完了，或補充說明 |
+| `warning` | 有一部分不能用，但會繼續 |
+| `error` | 失敗，是最後一行 |
+
+`code` 有 `memory`、`disk full`、`missing`、`exists`、`busy`、`still on`（90 秒還沒關機）、`no qemu`（要先下載或設定路徑，什麼都還沒做）、`qemu`（下載、核對或路徑不對）、`download`（Ubuntu 下載失敗）、`user`（Ubuntu 自己已經有這個使用者或群組）、`init`、`interrupted`、`lost`（連線中斷）、`off`、`usage`。其他錯誤沒有 `code`，直接顯示 `text`。
+
+## 檔案位置
+
+照 [XDG Base Directory](https://specifications.freedesktop.org/basedir/latest/) 分成三個資料夾，都在你的使用者資料夾裡：
+
+| 資料夾 | 內容 |
+|---|---|
+| `.config\vm\` | `settings.json`：QEMU 的位置、要不要自動更新 |
+| `.local\share\vm\` | `machines\<名稱>\` 是一台 VM：硬碟 `disk.qcow2`、設定 `vm.json`、SSH 金鑰、開機紀錄 `serial.log`、`qemu.log`、`init.log`、`helper.log`。`qemu-<編號>\` 是解開的 QEMU，所有 VM 共用；換版本後，舊的等到沒有 VM 在用才刪掉 |
+| `.cache\vm\` | 下載的 Ubuntu，新增 VM 時共用。隨時可以刪，下次新增 VM 會重新下載 |
+
+- 要放到別的地方（例如 D 槽），先設環境變數 `XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_CACHE_HOME`，值是上一層的完整路徑，`vm` 會在裡面建一個 `vm` 資料夾。其他用 XDG 的程式也會跟著換位置。
+- 已經有 VM 時改 `XDG_DATA_HOME`，要先關掉所有 VM，再把 `vm` 資料夾搬過去，不然會找不到它們。
+- 公司的電腦如果登出時會把使用者資料夾同步到伺服器（漫遊設定檔），請把 `XDG_DATA_HOME` 設到別的地方，不然會連硬碟檔一起同步。
+- 要完全移除：關掉所有 VM，刪掉這三個資料夾，再刪掉 `~\.ssh\config` 的 `Include` 那一行。
+
+## 開發
+
+需要 [mise](https://mise.jdx.dev/)，Go 和 golangci-lint 由它安裝。`test`、`e2e`、`check`、`dist` 會用到 Windows，只能在 WSL 裡跑，另外需要 Python 3。其他的在 Mac 也能跑。
+
+```
+make setup           安裝工具和 push 前的檢查
+make build           編出 build/vm.exe
+make lint            格式和靜態檢查
+make test            單元測試（在 Windows 上跑）
+make e2e             真的建立、使用、刪除一台 VM，約 12 分鐘，要有 2 GB 可用的記憶體
+make check           lint + test + e2e
+make dist            把 vm.exe 和 QEMU 放到 Windows 的 Downloads\vm\
+make package         發行版的檔案，放在 build/package/
+```
+
+- 第一次 `make e2e` 或 `make dist` 會下載 QEMU（約 48 MB），並核對 SHA-256。
+- VM 開著時也能 `make dist`。背景的 `vm.exe` 繼續用舊版，直到那台 VM 關機。
+- `make build VM_RELEASES=http://…` 編出來的 `vm.exe` 會從那個網址找 QEMU 和新版，不連 GitHub。
+
+## 授權
+
+[GPL-3.0](LICENSE)。另外下載的 QEMU 是 GPL v2，來源和原始碼在 [qemu-msys2](https://github.com/linzeyan/qemu-msys2)。
+
+## 贊助
+
+贊助完全自願，不會解鎖任何功能。除了 Ko-fi，也可以用 [USDT 或 BTC](https://linzeyan.github.io/zh-tw/support/)。
+
+<a href="https://ko-fi.com/C7A32D2NFU"><img height="36" src="https://storage.ko-fi.com/cdn/kofi6.png?v=6" alt="Buy Me a Coffee at ko-fi.com"></a>

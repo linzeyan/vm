@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vm：不用管理員權限，就有一台 Ubuntu</title>
+<meta name="description" content="一個 vm.exe，在 Windows 上建立、使用和刪除 Ubuntu 虛擬機。給裝不了 WSL 的公司電腦和虛擬桌面。">
+<link rel="canonical" href="https://linzeyan.github.io/vm/">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:title" content="vm：不用管理員權限，就有一台 Ubuntu">
+<meta property="og:description" content="一個 vm.exe，在 Windows 上建立、使用和刪除 Ubuntu 虛擬機。">
+<meta property="og:url" content="https://linzeyan.github.io/vm/">
+<meta property="og:image" content="https://linzeyan.github.io/vm/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#3a6ea5">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="preload" href="font/lubrifont.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">跳到內容</a>
+<svg width="0" height="0" aria-hidden="true" class="symbols">
+  <symbol id="folder" viewBox="0 0 48 40"><path d="M2 6a4 4 0 0 1 4-4h11l5 5h20a4 4 0 0 1 4 4v23a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4z" fill="#d9a93a"/><path d="M2 15a3 3 0 0 1 3-3h38a3 3 0 0 1 3 3v19a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4z" fill="#f7cf5e"/></symbol>
+  <symbol id="file" viewBox="0 0 48 40"><path d="M12 1h16l9 9v27a2 2 0 0 1-2 2H12a2 2 0 0 1-2-2V3a2 2 0 0 1 2-2z" fill="#fff" stroke="#8a99ab" stroke-width="1.500"/><path d="M28 1v7a2 2 0 0 0 2 2h7M16 18h15M16 24h15M16 30h9" fill="none" stroke="#8a99ab" stroke-width="1.500"/></symbol>
+  <symbol id="disk" viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="10" rx="2" fill="#8a99ab"/><rect x="15" y="11" width="4" height="2" rx="1" fill="#fff"/></symbol>
+</svg>
+
+<header class="hero">
+  <nav class="wrap bar" aria-label="網站">
+    <a class="brand" href="./"><img src="icon.svg" alt="" width="40" height="40">vm</a>
+    <a class="source" href="https://github.com/linzeyan/vm">原始碼</a>
+  </nav>
+  <div class="wrap desktop">
+    <div class="pitch">
+      <h1>不用管理員權限，<br>就有一台 Ubuntu。</h1>
+      <p>給裝不了 WSL 的公司電腦和虛擬桌面。不用安裝，一個 <code>vm.exe</code> 就能在 Windows 上建立、使用和刪除 Ubuntu 虛擬機。</p>
+      <a class="get" href="https://github.com/linzeyan/vm/releases/latest">下載 Windows 版</a>
+      <p class="needs">下載名稱以 <code>windows-amd64.zip</code> 結尾的檔案，解壓縮就能用。需要 64 位元的 Windows 10 或 11。</p>
+    </div>
+
+    <section class="demo" aria-label="示範：在 Ubuntu 裡建的檔案，Windows 馬上看得到">
+      <div class="window explorer">
+        <div class="title"><svg aria-hidden="true"><use href="#folder"/></svg><span class="name">dev</span><svg class="controls" viewBox="0 0 78 10" aria-hidden="true"><path d="M0 5.500h10M34.500.500h9v9h-9zM68.500.500l9 9m0-9l-9 9" fill="none" stroke="currentColor"/></svg></div>
+        <div class="tools"><span class="path">V:\home\dev</span><button type="button" class="make">新增資料夾</button></div>
+        <div class="inside">
+          <div class="drives" role="group" aria-label="磁碟機">
+            <button type="button" value="C" aria-pressed="false"><svg aria-hidden="true"><use href="#disk"/></svg>C:</button>
+            <button type="button" value="V" aria-pressed="true"><img src="icon.svg" alt="" width="24" height="24">V:</button>
+          </div>
+          <ul class="files" aria-label="資料夾裡的檔案"><li class="new"><svg aria-hidden="true"><use href="#folder"/></svg>app</li></ul>
+        </div>
+      </div>
+      <div class="window terminal">
+        <div class="title"><span class="name">dev@dev: ~</span><svg class="controls" viewBox="0 0 78 10" aria-hidden="true"><path d="M0 5.500h10M34.500.500h9v9h-9zM68.500.500l9 9m0-9l-9 9" fill="none" stroke="currentColor"/></svg></div>
+        <div class="text">
+          <div class="log" role="log"><p>PS C:\Users\me&gt; <b>vm new dev</b></p><p>starting dev</p><p>dev is ready after 20 s</p><p>open a shell with: vm shell dev</p><p>PS C:\Users\me&gt; <b>vm shell dev</b></p><p><i>dev@dev:~$</i> <b>mkdir app</b></p></div>
+          <form><label for="command">dev@dev:~$</label><input id="command" aria-label="在示範的 Ubuntu 裡輸入指令" placeholder="在這裡打指令" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="send" maxlength="60"></form>
+        </div>
+      </div>
+      <div class="try" role="group" aria-label="可以試的指令">
+        <p>換你試，上面的資料夾會跟著變。</p>
+        <button type="button">touch notes.md</button>
+        <button type="button">cp /mnt/c/Users/me/report.csv .</button>
+        <button type="button">ls</button>
+        <button type="button">rm -r app</button>
+      </div>
+    </section>
+    <script src="demo.js"></script>
+  </div>
+</header>
+
+<main id="main">
+  <section class="sides">
+    <div class="wrap">
+      <h2>同一個東西，兩邊都拿得到</h2>
+      <p class="lead">不用上傳，也不用設定共用資料夾。開機之後，這些就已經接好了。</p>
+    </div>
+    <div class="halves">
+      <table>
+        <thead><tr><th scope="col">在 Windows</th><th scope="col">在 Ubuntu</th></tr></thead>
+        <tbody>
+          <tr><td><code>C:\Users\me\report.csv</code><span>你原本的檔案</span></td><td><code>/mnt/c/Users/me/report.csv</code><span>直接讀，直接改</span></td></tr>
+          <tr><td><code>V:\home\dev\app</code><span>用檔案總管打開</span></td><td><code>/home/dev/app</code><span>放在 Ubuntu 裡的專案</span></td></tr>
+          <tr><td><code>http://localhost:3000</code><span>用瀏覽器打開</span></td><td><code>npm run dev</code><span>程式開了 port，Windows 就連得到</span></td></tr>
+          <tr><td><b>檔案總管</b><span>打開 Ubuntu 目前的資料夾</span></td><td><code>explorer.exe .</code><span>Windows 程式可以直接執行</span></td></tr>
+          <tr><td><b>VS Code</b><span>打開 Ubuntu 裡的專案</span></td><td><code>code .</code><span>要先裝 Remote - SSH 擴充套件</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="wrap back">
+    <div>
+      <h2>用完的空間，會還給 Windows</h2>
+      <p>硬碟檔用多少才長多少。刪掉大量檔案之後，關機時會重做一份比較小的，把空間還給 C 槽。</p>
+      <p>記憶體不用等關機。閒下來幾分鐘，就自己還回去。</p>
+    </div>
+    <div class="bars">
+      <table>
+        <caption>硬碟檔的大小</caption>
+        <tr><th scope="row">寫了 1.3 GB 又刪掉</th><td style="--part:1">2.3 GB</td></tr>
+        <tr><th scope="row">關機之後</th><td style="--part:.42">1.0 GB</td></tr>
+      </table>
+      <table>
+        <caption>佔用的記憶體</caption>
+        <tr><th scope="row">吃記憶體的程式剛結束</th><td style="--part:.64">1.5 GB</td></tr>
+        <tr><th scope="row">閒置約兩分鐘</th><td style="--part:.004">0.01 GB</td></tr>
+      </table>
+      <p>在一台 Windows 10 虛擬桌面（12 核、12 GB）上實測，虛擬機用 2 核。</p>
+    </div>
+  </section>
+
+  <section class="wrap life">
+    <h2>弄壞了就刪掉，再開一台</h2>
+    <p class="lead">把要裝的東西寫成一支腳本，重建就只要一行。要開幾台都行，名字自己取。</p>
+    <dl>
+      <div><dt><code>vm new dev --init setup.sh</code></dt><dd>建一台叫 dev 的，照腳本裝好環境</dd></div>
+      <div><dt><code>vm shell dev</code></dt><dd>進去用。沒開機會先開</dd></div>
+      <div><dt><code>vm set dev --cpu 4 --mem 4G</code></dt><dd>加 CPU 和記憶體，下次開機生效</dd></div>
+      <div><dt><code>vm stop dev</code></dt><dd>關機</dd></div>
+      <div><dt><code>vm rm dev</code></dt><dd>整台刪掉，其他台不受影響</dd></div>
+    </dl>
+    <p><a href="https://github.com/linzeyan/vm#用法">全部的指令</a>寫在 GitHub。</p>
+  </section>
+
+  <section class="wrap know">
+    <h2>用之前先知道</h2>
+    <ul>
+      <li><h3>沒有硬體虛擬化，會慢很多</h3><p>電腦不支援或沒打開時一樣能用，只是會改成純模擬。</p></li>
+      <li><h3>不信任的程式，不要放進去跑</h3><p>虛擬機裡的程式能用你的帳號讀寫 C 槽、執行 Windows 程式，這點跟 WSL 一樣。</p></li>
+      <li><h3>大專案不要從 V: 開</h3><p>V: 適合看檔案、改設定、複製東西。檔案很多的專案，用 VS Code 的 Remote - SSH 開快得多。</p></li>
+      <li><h3>ARM 處理器的電腦還不能用</h3><p>QEMU 在 ARM 的 Windows 上一開機就會結束。需要 Intel 或 AMD 的處理器。</p></li>
+    </ul>
+  </section>
+
+  <section class="wrap facts">
+    <div>
+      <h2>什麼時候會連線</h2>
+      <p>第一次用的時候下載 QEMU，建立虛擬機時從 Ubuntu 官方下載系統和需要的套件。虛擬機開著的話，每天檢查一次 vm 有沒有新版，可以用 <code>vm update off</code> 關掉。不收集任何資料。</p>
+    </div>
+    <div>
+      <h2>怎麼移除</h2>
+      <p>所有檔案都在你的使用者資料夾，<code>.config</code>、<code>.local\share</code>、<code>.cache</code> 裡各有一個 <code>vm</code>。不想用了，關掉虛擬機，刪掉這三個 <code>vm</code>，再刪掉 <code>~\.ssh\config</code> 裡 <code>Include</code> 它的那一行。</p>
+    </div>
+    <div>
+      <h2>開放原始碼</h2>
+      <p>用 Go 寫成，以 GPL-3.0 授權，虛擬機的核心是 <a href="https://www.qemu.org/">QEMU</a>。有問題請<a href="https://github.com/linzeyan/vm/issues">到 GitHub 回報</a>。</p>
+    </div>
+  </section>
+</main>
+
+<footer class="wrap">
+  <p>標題字型是 <a href="https://github.com/NightFurySL2001/WD-XL-font">WD-XL 滑油字</a>，以 <a href="font/OFL.txt">SIL Open Font License</a> 授權。Windows 是 Microsoft 的商標，Ubuntu 是 Canonical 的商標，vm 和這兩家公司無關。</p>
+  <p><a class="sponsor" href="https://linzeyan.github.io/zh-tw/support/">贊助開發</a></p>
+</footer>
+</body>
+</html>
