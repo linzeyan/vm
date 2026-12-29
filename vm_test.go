@@ -32,7 +32,9 @@ import (
 
 func useTempHome(t *testing.T) {
 	t.Helper()
-	t.Setenv("USERPROFILE", t.TempDir())
+	home := t.TempDir()
+	t.Cleanup(func() { retry(func() error { return os.RemoveAll(home) }) })
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("XDG_DATA_HOME", t.TempDir()) // A socket cannot have a long path.
 	t.Setenv("XDG_CACHE_HOME", "")
