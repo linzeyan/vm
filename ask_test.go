@@ -230,7 +230,10 @@ func TestTheUserIsAskedForQEMU(t *testing.T) {
 	file, content := needNewQEMU(t, "1")
 	server.files["/download/linzeyan/vm/qemu-1/"+file] = content
 	exe := vmProgram(t)
-	own := t.TempDir()
+	own, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	writeFiles(t, own, qemuProgram, qemuImgProgram)
 	// Without it, Windows complains before it shows any files.
 	if err := os.Mkdir(filepath.Join(os.Getenv("USERPROFILE"), "Desktop"), 0o700); err != nil {
