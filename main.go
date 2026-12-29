@@ -13,7 +13,7 @@ import (
 	"text/tabwriter"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 const usage = `vm runs Ubuntu 24.04 machines on Windows.
 
