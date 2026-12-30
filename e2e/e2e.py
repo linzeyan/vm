@@ -776,8 +776,8 @@ def system(name):
     check("/mnt/c", sh(f"cat {LINUX_HOME}/shared/from-windows") == "hello" and read(f"{HOME}/shared/from-linux") == "back\n", sh("mount"))
     check("Windows programs", sh("cmd.exe /c echo from windows").strip() == "from windows", vm("shell", name, "cmd.exe /c echo from windows; ls -la /usr/local/bin /usr/local/lib"))
     if sh("ls -d /run/systemd/system"):
-        sh("sudo systemctl restart systemd-binfmt")
-        check("Windows programs after an update of packages", sh("cmd.exe /c echo from windows").strip() == "from windows", vm("shell", name, "ls /proc/sys/fs/binfmt_misc /etc/binfmt.d; cmd.exe /c echo from windows"))
+        out = sh("sudo systemctl restart systemd-binfmt; cmd.exe /c echo from windows; ls /proc/sys/fs/binfmt_misc /etc/binfmt.d")
+        check("Windows programs after an update of packages", out.startswith("from windows"), out)
     check("wslpath", sh("wslpath -w /mnt/c/Users") == "C:\\Users", sh("wslpath -w /mnt/c/Users"))
     needs = "for p in tar gzip; do command -v $p >/dev/null || echo no $p; done; command -v curl wget >/dev/null || echo no curl"
     check("what VS Code needs for Remote - SSH is there", sh(needs) == "", sh(needs))
