@@ -344,6 +344,7 @@ def windows_programs():
 
     check("cmd.exe runs", "Microsoft Windows" in sh("cmd.exe /c ver")[1], sh("cmd.exe /c ver"))
     check("Chinese output is UTF-8 without a terminal", "找不到" in sh("cmd.exe /c dir nothere 2>&1; powershell.exe -NoProfile -c '\"找不到 $PWD\"'")[1], sh("powershell.exe -NoProfile -c '\"找不到\"'"))
+    check("it still runs after apt has updated Python", "Microsoft Windows" in sh("sudo systemctl restart systemd-binfmt; cmd.exe /c ver")[1], sh("ls /proc/sys/fs/binfmt_misc; cmd.exe /c ver"))
     check("root can run it too", "Microsoft Windows" in sh("sudo cmd.exe /c ver")[1])
     check("its exit code comes back", sh("cmd.exe /c exit 9")[0] == 9)
     check("exit code 256 does not become 0", sh("cmd.exe /c exit 256")[0] == 1)
@@ -774,6 +775,9 @@ def system(name):
     sh(f"echo back > {LINUX_HOME}/shared/from-linux")
     check("/mnt/c", sh(f"cat {LINUX_HOME}/shared/from-windows") == "hello" and read(f"{HOME}/shared/from-linux") == "back\n", sh("mount"))
     check("Windows programs", sh("cmd.exe /c echo from windows").strip() == "from windows", vm("shell", name, "cmd.exe /c echo from windows; ls -la /usr/local/bin /usr/local/lib"))
+    if sh("ls -d /run/systemd/system"):
+        sh("sudo systemctl restart systemd-binfmt")
+        check("Windows programs after an update of packages", sh("cmd.exe /c echo from windows").strip() == "from windows", vm("shell", name, "ls /proc/sys/fs/binfmt_misc /etc/binfmt.d; cmd.exe /c echo from windows"))
     check("wslpath", sh("wslpath -w /mnt/c/Users") == "C:\\Users", sh("wslpath -w /mnt/c/Users"))
     needs = "for p in tar gzip; do command -v $p >/dev/null || echo no $p; done; command -v curl wget >/dev/null || echo no curl"
     check("what VS Code needs for Remote - SSH is there", sh(needs) == "", sh(needs))

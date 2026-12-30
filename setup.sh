@@ -44,5 +44,12 @@ EOF
   sudo chmod 755 $bin/code
   sudo mv "$run.part" "$run" || exit 1
 fi
-[ -e /proc/sys/fs/binfmt_misc/register ] || sudo sh -c 'modprobe binfmt_misc; mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc'
-[ -e /proc/sys/fs/binfmt_misc/vm-run ] || echo ":vm-run:M::MZ::$run:F" | sudo tee /proc/sys/fs/binfmt_misc/register >/dev/null
+misc=/proc/sys/fs/binfmt_misc
+[ -e $misc/register ] || sudo sh -c "modprobe binfmt_misc; mount -t binfmt_misc binfmt_misc $misc"
+entry=":vm-run:M::MZ::$run:F"
+if [ "$(cat /etc/binfmt.d/vm-run.conf 2>/dev/null)" != "$entry" ]; then
+  sudo mkdir -p /etc/binfmt.d
+  echo "$entry" | sudo tee /etc/binfmt.d/vm-run.conf >/dev/null
+  [ ! -e $misc/vm-run ] || echo -1 | sudo tee $misc/vm-run >/dev/null
+fi
+[ -e $misc/vm-run ] || echo "$entry" | sudo tee $misc/register >/dev/null
