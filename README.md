@@ -51,7 +51,7 @@ vm version
 | `alma` | AlmaLinux 10 | 520 MB | `dnf` |
 | `opensuse` | openSUSE Leap 16.1 | 340 MB | `zypper` |
 
-下面寫的功能每一種都能用，除了 Alpine 不能用 VS Code 的 Remote - SSH（[VS Code 不支援](https://code.visualstudio.com/docs/remote/ssh#_remote-ssh-limitations)）。Arch 第一次開機會先更新整個系統。
+下面寫的功能每一種都能用。只有 Alpine 要注意：用 VS Code 的 Remote - SSH 開資料夾、開終端機都實測可以，但 [VS Code 官方不支援](https://code.visualstudio.com/docs/remote/ssh#_remote-ssh-limitations)，有些擴充套件可能不能用。Arch 第一次開機會先更新整個系統。
 
 ## QEMU
 
@@ -195,6 +195,7 @@ make lint            格式和靜態檢查
 make test            單元測試（在 Windows 上跑）
 make e2e             真的建立、使用、刪除一台 VM，約 12 分鐘，要有 2 GB 可用的記憶體
 python3 e2e/e2e.py build/vm.exe debian     同上，換成別的系統，約 5 分鐘
+python3 e2e/vscode.py build/vm.exe debian  VS Code 用 Remote - SSH 打開 VM 裡的資料夾，約 4 分鐘；不寫系統就測全部
 make check           lint + test + e2e
 make dist            把 vm.exe 和 QEMU 放到 Windows 的 Downloads\vm\
 make package         發行版的檔案，放在 build/package/
