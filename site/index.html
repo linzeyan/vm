@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>vm：不用管理員權限，就有一台 Ubuntu</title>
-<meta name="description" content="一個 vm.exe，在 Windows 上建立、使用和刪除 Ubuntu 虛擬機。給裝不了 WSL 的公司電腦和虛擬桌面。">
+<title>vm：不用管理員權限，就有一台 Linux</title>
+<meta name="description" content="一個 vm.exe，在 Windows 上建立、使用和刪除 Linux 虛擬機。給裝不了 WSL 的公司電腦和虛擬桌面。">
 <link rel="canonical" href="https://linzeyan.github.io/vm/">
 <meta property="og:type" content="website">
 <meta property="og:locale" content="zh_TW">
-<meta property="og:title" content="vm：不用管理員權限，就有一台 Ubuntu">
-<meta property="og:description" content="一個 vm.exe，在 Windows 上建立、使用和刪除 Ubuntu 虛擬機。">
+<meta property="og:title" content="vm：不用管理員權限，就有一台 Linux">
+<meta property="og:description" content="一個 vm.exe，在 Windows 上建立、使用和刪除 Linux 虛擬機。">
 <meta property="og:url" content="https://linzeyan.github.io/vm/">
 <meta property="og:image" content="https://linzeyan.github.io/vm/og.png">
 <meta name="twitter:card" content="summary_large_image">
@@ -34,8 +34,8 @@
   </nav>
   <div class="wrap desktop">
     <div class="pitch">
-      <h1>不用管理員權限，<br>就有一台 Ubuntu。</h1>
-      <p>給裝不了 WSL 的公司電腦和虛擬桌面。不用安裝，一個 <code>vm.exe</code> 就能在 Windows 上建立、使用和刪除 Ubuntu 虛擬機。</p>
+      <h1>不用管理員權限，<br>就有一台 Linux。</h1>
+      <p>給裝不了 WSL 的公司電腦和虛擬桌面。不用安裝，一個 <code>vm.exe</code> 就能在 Windows 上建立、使用和刪除 Linux 虛擬機。預設是 Ubuntu 24.04，也可以選 Debian、Fedora、Arch、Alpine、Rocky、AlmaLinux 或 openSUSE。</p>
       <a class="get" href="https://github.com/linzeyan/vm/releases/latest">下載 Windows 版</a>
       <p class="needs">下載名稱以 <code>windows-amd64.zip</code> 結尾的檔案，解壓縮就能用。需要 64 位元的 Windows 10 或 11。</p>
     </div>
@@ -79,13 +79,13 @@
     </div>
     <div class="halves">
       <table>
-        <thead><tr><th scope="col">在 Windows</th><th scope="col">在 Ubuntu</th></tr></thead>
+        <thead><tr><th scope="col">在 Windows</th><th scope="col">在 Linux</th></tr></thead>
         <tbody>
           <tr><td><code>C:\Users\me\report.csv</code><span>你原本的檔案</span></td><td><code>/mnt/c/Users/me/report.csv</code><span>直接讀，直接改</span></td></tr>
-          <tr><td><code>V:\home\dev\app</code><span>用檔案總管打開</span></td><td><code>/home/dev/app</code><span>放在 Ubuntu 裡的專案</span></td></tr>
+          <tr><td><code>V:\home\dev\app</code><span>用檔案總管打開</span></td><td><code>/home/dev/app</code><span>放在 Linux 裡的專案</span></td></tr>
           <tr><td><code>http://localhost:3000</code><span>用瀏覽器打開</span></td><td><code>npm run dev</code><span>程式開了 port，Windows 就連得到</span></td></tr>
-          <tr><td><b>檔案總管</b><span>打開 Ubuntu 目前的資料夾</span></td><td><code>explorer.exe .</code><span>Windows 程式可以直接執行</span></td></tr>
-          <tr><td><b>VS Code</b><span>打開 Ubuntu 裡的專案</span></td><td><code>code .</code><span>要先裝 Remote - SSH 擴充套件</span></td></tr>
+          <tr><td><b>檔案總管</b><span>打開 Linux 目前的資料夾</span></td><td><code>explorer.exe .</code><span>Windows 程式可以直接執行</span></td></tr>
+          <tr><td><b>VS Code</b><span>打開 Linux 裡的專案</span></td><td><code>code .</code><span>要先裝 Remote - SSH 擴充套件</span></td></tr>
         </tbody>
       </table>
     </div>
@@ -95,7 +95,7 @@
     <div>
       <h2>用完的空間，會還給 Windows</h2>
       <p>硬碟檔用多少才長多少。刪掉大量檔案之後，關機時會重做一份比較小的，把空間還給 C 槽。</p>
-      <p>記憶體不用等關機。閒下來幾分鐘，就自己還回去。</p>
+      <p>記憶體不用等關機。閒下來幾分鐘，沒在用的先還七成，留三成讓你回來時不用等；閒了一小時，剩下的也還。</p>
     </div>
     <div class="bars">
       <table>
@@ -105,10 +105,11 @@
       </table>
       <table>
         <caption>佔用的記憶體</caption>
-        <tr><th scope="row">吃記憶體的程式剛結束</th><td style="--part:.64">1.5 GB</td></tr>
-        <tr><th scope="row">閒置約兩分鐘</th><td style="--part:.004">0.01 GB</td></tr>
+        <tr><th scope="row">吃記憶體的程式剛結束</th><td style="--part:.78">1.8 GB</td></tr>
+        <tr><th scope="row">閒置約兩分鐘</th><td style="--part:.39">0.9 GB</td></tr>
+        <tr><th scope="row">閒置超過一小時</th><td style="--part:.17">0.4 GB</td></tr>
       </table>
-      <p>在一台 Windows 10 虛擬桌面（12 核、12 GB）上實測，虛擬機用 2 核。</p>
+      <p>在一台 Windows 10 虛擬桌面（12 核、12 GB）上實測，虛擬機用 2 核、2 GB。</p>
     </div>
   </section>
 
@@ -117,6 +118,7 @@
     <p class="lead">把要裝的東西寫成一支腳本，重建就只要一行。要開幾台都行，名字自己取。</p>
     <dl>
       <div><dt><code>vm new dev --init setup.sh</code></dt><dd>建一台叫 dev 的，照腳本裝好環境</dd></div>
+      <div><dt><code>vm new --os debian</code></dt><dd>裝別的系統，一共有九種可以選</dd></div>
       <div><dt><code>vm shell dev</code></dt><dd>進去用。沒開機會先開</dd></div>
       <div><dt><code>vm set dev --cpu 4 --mem 4G</code></dt><dd>加 CPU 和記憶體，下次開機生效</dd></div>
       <div><dt><code>vm stop dev</code></dt><dd>關機</dd></div>
@@ -138,7 +140,7 @@
   <section class="wrap facts">
     <div>
       <h2>什麼時候會連線</h2>
-      <p>第一次用的時候下載 QEMU，建立虛擬機時從 Ubuntu 官方下載系統和需要的套件。虛擬機開著的話，每天檢查一次 vm 有沒有新版，可以用 <code>vm update off</code> 關掉。不收集任何資料。</p>
+      <p>第一次用的時候下載 QEMU，建立虛擬機時從那個系統的官方網站下載映像檔和需要的套件。虛擬機開著的話，每天檢查一次 vm 有沒有新版，可以用 <code>vm update off</code> 關掉。不收集任何資料。</p>
     </div>
     <div>
       <h2>怎麼移除</h2>
@@ -152,7 +154,7 @@
 </main>
 
 <footer class="wrap">
-  <p>標題字型是 <a href="https://github.com/NightFurySL2001/WD-XL-font">WD-XL 滑油字</a>，以 <a href="font/OFL.txt">SIL Open Font License</a> 授權。Windows 是 Microsoft 的商標，Ubuntu 是 Canonical 的商標，vm 和這兩家公司無關。</p>
+  <p>標題字型是 <a href="https://github.com/NightFurySL2001/WD-XL-font">WD-XL 滑油字</a>，以 <a href="font/OFL.txt">SIL Open Font License</a> 授權。Windows 是 Microsoft 的商標，Ubuntu 是 Canonical 的商標，其他系統的名稱屬於各自的擁有者，vm 和他們都無關。</p>
   <p><a class="sponsor" href="https://linzeyan.github.io/zh-tw/support/">贊助開發</a></p>
 </footer>
 </body>

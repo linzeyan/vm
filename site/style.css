@@ -216,7 +216,7 @@ footer p { max-width: 46em; }
   .halves tr > td:last-child { padding-block: 16px; background: var(--aubergine); }
   .halves td::before { display: block; font-size: 14px; }
   .halves tr > :first-child::before { content: "在 Windows"; }
-  .halves tr > :last-child::before { content: "在 Ubuntu"; color: var(--petal); }
+  .halves tr > :last-child::before { content: "在 Linux"; color: var(--petal); }
 }
 
 @media (min-width: 700px) {
