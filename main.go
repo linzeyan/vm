@@ -42,7 +42,7 @@ const usage = `vm runs Linux machines on Windows.
   vm --json COMMAND...     for programs: ls, port, qemu and version print JSON, and every line on stderr is a JSON object
 `
 
-var errUsage = errors.New("usage")
+var errUsage = problemf("usage", "usage")
 
 func main() {
 	args := os.Args[1:]

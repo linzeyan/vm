@@ -532,20 +532,23 @@ func TestMemoryIsReturnedOnlyWhenUnused(t *testing.T) {
 	for _, c := range []struct {
 		what                   string
 		use                    memoryUse
+		idle                   time.Duration
 		kept, left             int
 		returnable, idleCaches bool
 	}{
-		{"idle, a big program ended", memoryUse{0, 0, 2000, 1700, 100, 1800}, 0, 0, true, false},
-		{"the same while it works", memoryUse{0.9, 0.9, 2000, 1700, 100, 1800}, 0, 0, false, false},
-		{"idle, but the memory is in use", memoryUse{0, 0, 2000, 300, 100, 1800}, 0, 0, false, false},
-		{"already returned", memoryUse{0, 0, 2000, 1700, 100, 60}, 0, 0, false, false},
-		{"idle for minutes, files in the cache", memoryUse{0, 0, 2000, 300, 1400, 1800}, 0, 0, false, true},
-		{"it worked a minute ago", memoryUse{0, 0.4, 2000, 300, 1400, 1800}, 0, 0, false, false},
-		{"QEMU itself needs more than the rest", memoryUse{0, 0, 2000, 1700, 100, 700}, 0, 350, false, false},
-		{"another program ended after that", memoryUse{0, 0, 2000, 1700, 100, 1200}, 0, 350, true, false},
-		{"the rest of the cache cannot be dropped", memoryUse{0, 0, 2000, 900, 600, 1200}, 600, 0, false, false},
+		{"idle, a big program ended", memoryUse{0, 0, 2000, 1700, 100, 1800}, 0, 0, 0, true, false},
+		{"what stays for an hour", memoryUse{0, 0, 2000, 1700, 100, 850}, 59 * time.Minute, 0, 30, false, false},
+		{"and then goes as well", memoryUse{0, 0, 2000, 1700, 100, 850}, time.Hour, 0, 30, true, false},
+		{"the same while it works", memoryUse{0.9, 0.9, 2000, 1700, 100, 1800}, 0, 0, 0, false, false},
+		{"idle, but the memory is in use", memoryUse{0, 0, 2000, 300, 100, 1800}, time.Hour, 0, 0, false, false},
+		{"already returned", memoryUse{0, 0, 2000, 1700, 100, 60}, time.Hour, 0, 0, false, false},
+		{"idle for minutes, files in the cache", memoryUse{0, 0, 2000, 300, 1400, 1800}, 0, 0, 0, false, true},
+		{"it worked a minute ago", memoryUse{0, 0.4, 2000, 300, 1400, 1800}, 0, 0, 0, false, false},
+		{"QEMU itself needs more than the rest", memoryUse{0, 0, 2000, 1700, 100, 700}, time.Hour, 0, 350, false, false},
+		{"another program ended after that", memoryUse{0, 0, 2000, 1700, 100, 1200}, time.Hour, 0, 350, true, false},
+		{"the rest of the cache cannot be dropped", memoryUse{0, 0, 2000, 900, 600, 1200}, time.Hour, 600, 0, false, false},
 	} {
-		if got := c.use.returnable(c.left); got != c.returnable {
+		if got := c.use.returnable(c.idle, c.left); got != c.returnable {
 			t.Errorf("%s: returnable is %v", c.what, got)
 		}
 		if got := c.use.cacheIsIdle(c.kept); got != c.idleCaches {
@@ -865,7 +868,7 @@ func TestProgramsGetOneNoticePerLine(t *testing.T) {
 {"event":"downloading","code":"qemu","percent":2}
 {"event":"downloading","code":"qemu","percent":100}
 {"event":"error","code":"memory","text":"outer: two\nlines"}
-{"event":"error","text":"usage"}
+{"event":"error","code":"usage","text":"usage"}
 `
 	if string(b) != want {
 		t.Errorf("got %s", b)

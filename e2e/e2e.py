@@ -481,10 +481,15 @@ def memory():
     vm("shell", VM, "setsid python3 -c 'import os, time; x = os.urandom(300_000_000); time.sleep(300)' >/dev/null 2>&1 </dev/null &")
     vm("shell", VM, "python3 -c 'x = b\"x\" * 1_100_000_000'")
     before, t = held_mb(), time.time()
-    while (now := held_mb()) > before - 700 and time.time() - t < 240:
+    while held_mb() > before - 500 and time.time() - t < 240:
         time.sleep(3)
-    check(f"unused memory goes back to Windows ({before} MB to {now} MB after {time.time() - t:.0f} s)", now <= before - 700)
-    check(f"but not what a program still uses ({now} MB)", now > 300)
+    seconds = time.time() - t
+    time.sleep(3)
+    now = held_mb()
+    check(f"unused memory goes back to Windows ({before} MB to {now} MB after {seconds:.0f} s)", now <= before - 500)
+    vm("shell", VM, "python3 -c 'x = b\"x\" * 300_000_000'")
+    then = held_mb()
+    check(f"but not all of it, and Linux takes what stayed first ({now} MB to {then} MB)", now > 700 and then < now + 150)
     vm("shell", VM, "pkill -f urandom")
     threads = int(powershell(f"(Get-Process -Id {read(f'{DATA}/machines/{VM}/pid')}).Threads.Count"))
     check(f"QEMU keeps the threads for its disk while it is idle ({threads})", threads >= 64)
@@ -631,9 +636,9 @@ def programs():
     code, out, seen = notices("shell", VM, "cat; echo; exit 7", stdin=b"in")
     check("a program sees the start of the machine, and only then the command", (code, out) == (7, "in") and [n["event"] for n in seen] == ["starting", "ready"], (code, out, seen))
     check("run uses a machine that is on", vm("run", VM, "cat; exit 6", stdin=b"in")[:2] == (6, "in"))
-    for args, expected in [(["shell", "nothere"], "missing"), (["new", VM], "exists"), (["port", VM, "x"], None)]:
+    for args, expected in [(["shell", "nothere"], "missing"), (["new", VM], "exists"), (["port", VM, "x"], "usage")]:
         code, out, seen = notices(*args)
-        check(f"--json {' '.join(args)}", code == (1 if expected else 2) and [(n["event"], n.get("code")) for n in seen] == [("error", expected)], (code, out, seen))
+        check(f"--json {' '.join(args)}", code == (2 if expected == "usage" else 1) and [(n["event"], n.get("code")) for n in seen] == [("error", expected)], (code, out, seen))
 
 
 def updates():

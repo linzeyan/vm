@@ -2,12 +2,12 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"compress/gzip"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"time"
 	"unsafe"
 
@@ -35,9 +35,19 @@ func (u memoryUse) surplus() int {
 	return u.held - (u.total - u.free)
 }
 
-// returnable tells whether Windows would get memory back that Linux does not use. left is what stayed the last time.
-func (u memoryUse) returnable(left int) bool {
-	return u.load1 < 0.2 && u.surplus() > max(left, 0)+256
+func (u memoryUse) isIdle() bool { return u.load1 < 0.2 }
+
+// reserve is how much of the memory that Linux does not use stays in QEMU after this time without work.
+func (u memoryUse) reserve(idle time.Duration) int {
+	if idle < time.Hour {
+		return u.free * 3 / 10
+	}
+	return 0
+}
+
+// returnable tells whether Windows would get enough back to be worth it. left is what stayed the last time, without the reserve.
+func (u memoryUse) returnable(idle time.Duration, left int) bool {
+	return u.isIdle() && u.surplus()-u.reserve(idle) > max(left, 0)+256
 }
 
 // cacheIsIdle tells whether Linux should forget the files it read. kept is what it could not forget the last time.
@@ -61,7 +71,7 @@ func (m *Machine) returnMemory(client *ssh.Client) error {
 	}
 	defer windows.CloseHandle(qemu)
 
-	command, kept, left := "look", 0, 0
+	command, kept, left, worked := "look", 0, 0, time.Now()
 	for {
 		time.Sleep(30 * time.Second)
 		answer, err := report(command)
@@ -78,14 +88,17 @@ func (m *Machine) returnMemory(client *ssh.Client) error {
 		if command == "drop" {
 			kept = u.cache
 		}
-		if u.returnable(left) {
-			if err := returnFree(client, qemu); err != nil {
+		if !u.isIdle() {
+			worked = time.Now()
+		}
+		if idle := time.Since(worked); u.returnable(idle, left) {
+			if err := returnFree(client, qemu, u.reserve(idle)); err != nil {
 				return err
 			}
 			if u.held, err = workingSetMB(qemu); err != nil {
 				return err
 			}
-			left = u.surplus()
+			left = u.surplus() - u.reserve(idle)
 		}
 		command = "look"
 		if u.cacheIsIdle(kept) {
@@ -94,21 +107,36 @@ func (m *Machine) returnMemory(client *ssh.Client) error {
 	}
 }
 
-// returnFree takes the memory that Linux does not use away from QEMU. What Linux uses stays, or it would stand still later.
-func returnFree(client *ssh.Client, qemu windows.Handle) error {
+// Takes the memory that is to stay, in MB, and tells which pages are free without it. At the end of the input it lets go.
+const reportPages = `exec sudo sh -c '
+f=$(mktemp -p /dev/shm) && exec 3>"$f" && rm "$f" && dd if=/dev/zero bs=1M count=%d status=none >&3 || exit
+cat /proc/kpageflags | gzip
+read -r _'`
+
+// returnFree takes the memory that Linux does not use away from QEMU, but for a reserve in MB. What Linux uses stays, or
+// it would stand still later.
+func returnFree(client *ssh.Client, qemu windows.Handle, reserve int) error {
 	s, err := client.NewSession()
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	packed, err := s.Output("sudo gzip -c /proc/kpageflags")
-	if err != nil {
-		return fmt.Errorf("asking which memory is free: %w", err)
+	if _, err := s.StdinPipe(); err != nil {
+		return err
 	}
-	flags, err := gzip.NewReader(bytes.NewReader(packed))
+	packed, err := s.StdoutPipe()
 	if err != nil {
 		return err
 	}
+	s.Stderr = os.Stderr
+	if err := s.Start(fmt.Sprintf(reportPages, reserve)); err != nil {
+		return err
+	}
+	flags, err := gzip.NewReader(packed)
+	if err != nil {
+		return fmt.Errorf("asking which memory is free: %w", err)
+	}
+	flags.Multistream(false)
 	parts, err := freeParts(flags)
 	if err != nil {
 		return err
