@@ -196,6 +196,7 @@ make test            單元測試（在 Windows 上跑）
 make e2e             真的建立、使用、刪除一台 VM，約 12 分鐘，要有 2 GB 可用的記憶體
 python3 e2e/e2e.py build/vm.exe debian     同上，換成別的系統，約 5 分鐘
 python3 e2e/vscode.py build/vm.exe debian  VS Code 用 Remote - SSH 打開 VM 裡的資料夾，約 4 分鐘；不寫系統就測全部
+python3 e2e/watch.py LOG 指令    跑這個指令的時候，順便記錄每個 QEMU 的 handle，突然變多就失敗。上面的測試都會自己開
 make check           lint + test + e2e
 make dist            把 vm.exe 和 QEMU 放到 Windows 的 Downloads\vm\
 make package         發行版的檔案，放在 build/package/

@@ -53,9 +53,9 @@ e2e: build build/$(QEMU) ## Create, use and delete a real machine; about 12 minu
 
 lint: build/vm-run ## Formatting and static checks
 	@test -z "$$($(RUN) gofmt -l .)" || { $(RUN) gofmt -d .; exit 1; }
-	$(GO) vet .
+	$(GO) vet . ./e2e/handles
 	$(LINUX) go vet ./run ./interop
-	GOOS=windows $(RUN) golangci-lint run --disable errcheck .
+	GOOS=windows $(RUN) golangci-lint run --disable errcheck . ./e2e/handles
 	$(LINUX) golangci-lint run --disable errcheck ./run ./interop
 	@git diff --quiet HEAD && git rev-parse 'HEAD^{tree}' >"$$(git rev-parse --git-path lint-ok)" || true
 

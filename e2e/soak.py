@@ -5,7 +5,8 @@ Usage: vm.exe new soak --init soak-init.sh   once
        e2e/soak.py                           one round; the systemd user timer vm-soak starts it every 15 minutes
        e2e/soak.py report                    what happened so far
 Every round is a line in vm-soak/rounds.jsonl at the top of the repository. After a problem the machine's logs are
-copied next to it. Rounds only happen while WSL is on, the machine itself does not need WSL.
+copied next to it. The unit vm-soak-watch writes the handles of QEMU to vm-soak/handles.log.
+Rounds only happen while WSL is on, the machine itself does not need WSL.
 """
 
 import base64
@@ -136,6 +137,14 @@ def rounds():
     return [json.loads(line) for line in open(f"{LOG}/rounds.jsonl")]
 
 
+def watch_handles(problems, known):
+    if subprocess.run(["systemctl", "--user", "is-active", "-q", "vm-soak-watch"]).returncode:
+        subprocess.run(["systemd-run", "--user", "-q", "--collect", "--unit=vm-soak-watch", sys.executable, f"{os.path.dirname(os.path.abspath(__file__))}/watch.py", f"{LOG}/handles.log"], check=True)
+    if os.path.exists(f"{LOG}/handles.log") and os.path.exists(f"{MACHINE}/pid"):
+        qemu = open(f"{MACHINE}/pid").read().strip()
+        problems += [line for line in open(f"{LOG}/handles.log").read().split("\n") if f" JUMP: QEMU {qemu} " in line and line not in known]
+
+
 def one_round():
     before = rounds()
     last = next((r for r in reversed(before) if r.get("windows")), None)
@@ -158,6 +167,7 @@ def one_round():
             problems.append(f"vm {args[0]} failed: {err}")
 
     try:
+        watch_handles(problems, {p for b in before for p in b["problems"]})
         machine = state()
         if not machine:
             raise RuntimeError("there is no machine called " + VM)
@@ -204,7 +214,8 @@ def one_round():
                          (f"the port answers {w['port']}", w["port"] == stamp), (f"the clock is off by {clock:.1f} s", abs(clock) < 10),
                          ("what Windows saved did not arrive", vm("shell", VM, "cat ~/soak/from-windows")[1] == stamp),
                          ("no network, but Windows has it", g["network"] or w["network"] != "True"),
-                         ("the helper is gone", w["helper"]), ("QEMU is gone", w["qemu"])]:
+                         ("the helper is gone", w["helper"]), ("QEMU is gone", w["qemu"]),
+                         ("nobody watches the handles of QEMU", f" QEMU {open(f'{MACHINE}/pid').read().strip()} " in open(f"{LOG}/handles.log").read())]:
             if not ok:
                 problems.append(what)
         r["seconds"] = round(time.time() - now.timestamp())

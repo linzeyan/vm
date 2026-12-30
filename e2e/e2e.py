@@ -26,6 +26,8 @@ import threading
 import time
 import zipfile
 
+import watch
+
 WIN_TEMP = subprocess.run(["/mnt/c/Windows/System32/cmd.exe", "/c", "echo %TEMP%"], capture_output=True, text=True,
                           cwd="/mnt/c", stdin=subprocess.DEVNULL).stdout.strip()
 TEMP = subprocess.run(["wslpath", WIN_TEMP], capture_output=True, text=True, check=True).stdout.strip()
@@ -39,8 +41,10 @@ WINDOWS_HOME = f"{WIN_TEMP}\\vm-e2e"
 LINUX_HOME = "/mnt/c" + WINDOWS_HOME[2:].replace("\\", "/")
 SOURCE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QEMU = open(f"{SOURCE}/qemu.sha256").read().split()[1]
+HANDLES = f"{HOME}/handles.log"
 V = "V:"  # the drive of the machine, another letter if one of yours is on
 failed = []
+provoked = []
 
 
 NOT_STARTED = "UtilAcceptVsock"  # WSL says this when it had no memory in one piece to start a Windows program with.
@@ -920,12 +924,26 @@ def main():
     login_shell()
     power()
     updates()
+    handles()
 
     code, _, err = vm("rm", VM, stdin=b"n\n")
     check("rm asks first", code == 1 and os.path.isdir(f"{DATA}/machines/{VM}"), err)
     code, _, err = vm("rm", VM, "--yes")
     check("rm deletes the machine", code == 0 and qemus() == before and not os.path.exists(f"{DATA}/machines/{VM}"), err)
     check("nothing is left running, ssh forgets the machine", not tasks("vm-e2e.exe") and VM not in read(f"{DATA}/ssh_config"), tasks("vm-e2e.exe"))
+
+
+def handles():
+    """QEMU keeps 4 for every "vm ls", so many of them look like the jump that the watcher is there for."""
+    vm("start", VM)
+    before = len(watch.jumps(HANDLES))
+    for _ in range(30):  # the watcher leaves out the first minute of a machine
+        at_once(10, "ls")
+        time.sleep(3)
+        if found := watch.jumps(HANDLES)[before:]:
+            break
+    provoked.extend(found)
+    check("a jump of QEMU's handles is noticed, with what they are", found and "socket" in found[0], found)
 
 
 def prepare(everything):
@@ -939,6 +957,8 @@ def prepare(everything):
     elif os.path.exists(f"{DATA}/machines/{VM}/vm.json"):
         vm("stop", VM)
     os.makedirs(HOME, exist_ok=True)
+    if os.path.exists(HANDLES):
+        os.remove(HANDLES)
     if os.path.exists(f"{HOME}/.config/vm/settings.json"):
         os.remove(f"{HOME}/.config/vm/settings.json")
     shutil.copy(sys.argv[1], EXE)
@@ -950,6 +970,7 @@ def prepare(everything):
 T0 = time.time()
 parts = sys.argv[2:]
 prepare(not parts)
+watcher = watch.start(HANDLES)
 try:
     if not parts:
         main()
@@ -962,5 +983,8 @@ try:
 finally:
     if not parts and os.path.exists(f"{DATA}/machines/{VM}/vm.json"):
         vm("rm", VM, "--yes")
+    watch.stop(watcher)
+unexpected = [jump for jump in watch.jumps(HANDLES) if jump not in provoked]
+check("QEMU's handles did not jump", not unexpected, "\n     ".join(unexpected))
 print(f"{len(failed)} failed: {failed}" if failed else "all passed")
 sys.exit(bool(failed))

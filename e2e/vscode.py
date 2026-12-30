@@ -16,6 +16,8 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import watch
+
 SOURCE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WIN_TEMP, LOCAL = subprocess.run(["/mnt/c/Windows/System32/cmd.exe", "/c", "echo %TEMP%& echo %LOCALAPPDATA%"], capture_output=True,
                                  text=True, cwd="/mnt/c", stdin=subprocess.DEVNULL).stdout.split()
@@ -49,6 +51,8 @@ def prepare():
     shutil.copy(sys.argv[1], f"{HOME}/vm.exe")
     shutil.copy(f"{SOURCE}/build/{QEMU}", HOME)
     vm("update", "off")
+    if os.path.exists(f"{HOME}/handles.log"):
+        os.remove(f"{HOME}/handles.log")
     with open(f"{HOME}/user/User/settings.json", "w") as f:
         json.dump({
             "remote.SSH.configFile": f"{WINDOWS_HOME}\\.ssh\\config",
@@ -112,8 +116,12 @@ def vscode(name, sh):
 
 
 prepare()
+watcher = watch.start(f"{HOME}/handles.log")
 with ThreadPoolExecutor(2) as pool:
     for done in [pool.submit(system, name) for name in SYSTEMS]:
         done.result()
+watch.stop(watcher)
+found = watch.jumps(f"{HOME}/handles.log")
+check("QEMU's handles did not jump", not found, "\n     ".join(found))
 print(f"{len(failed)} failed: {failed}" if failed else "all passed")
 sys.exit(bool(failed))
