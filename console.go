@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"sync"
 	"unsafe"
 
@@ -106,11 +107,20 @@ func startInConsole(console windows.Handle, start interop.Start) (windows.Handle
 	if err != nil {
 		return 0, err
 	}
+	var env []uint16
+	for _, variable := range (&exec.Cmd{Env: start.Env}).Environ() {
+		v, err := windows.UTF16FromString(variable)
+		if err != nil {
+			return 0, err
+		}
+		env = append(env, v...)
+	}
+	env = append(env, 0)
 	startup := windows.StartupInfoEx{ProcThreadAttributeList: attributes.List()}
 	startup.Cb = uint32(unsafe.Sizeof(startup))
 	startup.Flags = windows.STARTF_USESTDHANDLES
 	var info windows.ProcessInformation
-	err = windows.CreateProcess(path, line, nil, nil, false, windows.EXTENDED_STARTUPINFO_PRESENT, nil, dir, &startup.StartupInfo, &info)
+	err = windows.CreateProcess(path, line, nil, nil, false, windows.EXTENDED_STARTUPINFO_PRESENT|windows.CREATE_UNICODE_ENVIRONMENT, &env[0], dir, &startup.StartupInfo, &info)
 	if err != nil {
 		return 0, fmt.Errorf("%s: %w", start.Path, err)
 	}

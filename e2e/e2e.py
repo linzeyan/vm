@@ -355,6 +355,9 @@ def windows_programs():
     check("it starts in the folder you are in", sh(f"cd {c} && cmd.exe /c cd")[1].lower() == windows.lower(), sh(f"cd {c} && cmd.exe /c cd"))
     check("where Windows cannot go it starts where it can do no harm", sh("mkdir -p '/tmp/a:b'; cd '/tmp/a:b'; cmd.exe /c cd")[1].lower() == "c:\\windows", sh("cd '/tmp/a:b'; cmd.exe /c cd"))
     check("a path below /mnt/c becomes a Windows path", sh(f"cmd.exe /c type '{c}/中文 檔案.txt'")[1] == "from windows", sh(f"cmd.exe /c type '{c}/中文 檔案.txt'"))
+    out = sh("TEXT='中 文' FOLDER=/mnt/c/Users FOLDERS=/mnt/c/a:/home userprofile=/mnt/c/b WSLENV=TEXT:FOLDER/p:FOLDERS/l:userprofile/p "
+             "cmd.exe /c 'echo %TEXT% %FOLDER% %FOLDERS% %USERPROFILE%'")
+    check("it gets the variables in WSLENV", out[1] == f"中 文 C:\\Users C:\\a;{V}\\home C:\\b", out)
     check("wslpath", sh(f"wslpath -w {c}; cd {c}; wslpath -w .; wslpath -u '{windows}'; wslpath -m .")[1].split("\n")
           == [windows, windows, c, windows.replace("\\", "/")], sh(f"wslpath -w {c}; wslpath -u '{windows}'"))
     check("timeout ends the program on Windows as well", sh("timeout 2 /mnt/c/Windows/System32/PING.EXE -n 60 127.0.0.1")[0] == 124 and not wait_gone("PING.EXE"))
@@ -367,6 +370,8 @@ def windows_programs():
     t.send("echo stays; cmd.exe /c ver\r")
     seen = t.expect(r"stays\s+Microsoft Windows[^\n]*\n[^$]*\$ ")
     check("in a terminal the screen is not cleared", seen and "\x1b[2J" not in t.raw, repr(t.raw[-600:]))
+    t.send("TEXT=listed WSLENV=TEXT cmd.exe /c 'echo [%TEXT%]'\r")
+    check("variables reach it there too", t.expect(r"\[listed\]\s[^$]*\$ "), repr(t.seen[-600:]))
     t.send("cmd.exe\r")
     check("cmd.exe is interactive", t.expect(V + r"\\home\\tester>"), repr(t.seen[-600:]))
     t.send("echo 中文字\r")

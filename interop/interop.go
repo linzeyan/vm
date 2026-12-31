@@ -44,6 +44,7 @@ const (
 type Start struct {
 	Path string   `json:"path"`
 	Args []string `json:"args"`
+	Env  []string `json:"env"` // NAME=value, besides what the program gets anyway
 	Dir  string   `json:"dir"`
 	TTY  bool     `json:"tty"`
 	Size Size     `json:"size"`

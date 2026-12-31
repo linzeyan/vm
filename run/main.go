@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"golang.org/x/term"
@@ -72,6 +73,7 @@ func run(program string, args []string) (int, error) {
 		}
 		start.Args = append(start.Args, a)
 	}
+	start.Env = windowsEnv(os.Getenv("WSLENV"), letter)
 	if start.TTY {
 		start.Size = size(out)
 		old, err := term.MakeRaw(in)
@@ -115,6 +117,29 @@ func run(program string, args []string) (int, error) {
 			return 0, err
 		}
 	}
+}
+
+// windowsEnv returns the variables that Windows programs get. WSLENV lists them as in WSL, like "NAME:FOLDER/p:FOLDERS/l".
+func windowsEnv(list, drive string) []string {
+	var env []string
+	for entry := range strings.SplitSeq(list, ":") {
+		name, flags, _ := strings.Cut(entry, "/")
+		value := os.Getenv(name)
+		if value == "" || strings.Trim(flags, "plw") != "" {
+			continue
+		}
+		if strings.ContainsAny(flags, "pl") {
+			paths := strings.Split(value, ":")
+			for i, p := range paths {
+				if path, ok := interop.WindowsPath(p, drive); ok {
+					paths[i] = path
+				}
+			}
+			value = strings.Join(paths, ";")
+		}
+		env = append(env, name+"="+value)
+	}
+	return env
 }
 
 // exitCode fits a Windows exit code into the 8 bits Linux has, without turning a failure into 0.

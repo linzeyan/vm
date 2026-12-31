@@ -66,6 +66,7 @@ func serveRun(conn *interop.Conn) (uint32, error) {
 	if info, err := os.Stat(start.Dir); err != nil || !info.IsDir() {
 		start.Dir = os.Getenv("SystemRoot")
 	}
+	start.Env = append(os.Environ(), start.Env...)
 	if start.TTY {
 		return runInConsole(conn, start)
 	}
@@ -74,7 +75,7 @@ func serveRun(conn *interop.Conn) (uint32, error) {
 
 func runWithPipes(conn *interop.Conn, start interop.Start) (uint32, error) {
 	cmd := exec.Command(start.Path, start.Args...)
-	cmd.Dir = start.Dir
+	cmd.Dir, cmd.Env = start.Dir, start.Env
 	cmd.Stdout, cmd.Stderr = conn.Writer(interop.Stdout), conn.Writer(interop.Stderr)
 	windows.SetConsoleCP(utf8CodePage)
 	windows.SetConsoleOutputCP(utf8CodePage)

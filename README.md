@@ -137,6 +137,7 @@ wslpath -w .                                轉換路徑，-u 是反方向
 ```
 
 - 輸入、輸出、結束代碼、Ctrl+C 都跟一般指令一樣，中文輸出是 UTF-8。
+- 環境變數要列在 `WSLENV` 裡才會傳給 Windows 程式，寫法跟 WSL 一樣，例如 `FOLDER=/mnt/c/temp WSLENV=FOLDER/p cmd.exe /c set FOLDER`。名稱後面加 `/p` 或 `/l` 會轉換路徑，多個名稱用 `:` 隔開。
 - 放在 VM 硬碟裡的 `.exe` 也能執行，要先 `chmod +x`，檔案不能超過 50 MB。
 - Windows 進不去目前的資料夾時（例如名稱有 `:`），程式會在 `C:\Windows` 執行。
 - 沒有把 Windows 的 PATH 加進來，等於 WSL 設了 `appendWindowsPath = false`。
