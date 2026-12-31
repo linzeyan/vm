@@ -77,7 +77,7 @@ func webPort(ports []int) int {
 			return port
 		}
 	}
-	other := []int{22, 25, 53, 443, 1433, 1521, 2181, 2379, 3306, 4222, 5432, 5672, 6379, 6443, 9092, 9300, 11211, 27017}
+	other := []int{22, 25, 53, 443, 1433, 1521, 2181, 2379, 3306, 4222, 5432, 5672, 6379, 6443, 9092, 9153, 9300, 11211, 27017}
 	ports = slices.DeleteFunc(slices.Clone(ports), func(port int) bool { return slices.Contains(other, port) })
 	if len(ports) == 0 {
 		return 0

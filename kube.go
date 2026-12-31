@@ -34,8 +34,8 @@ const kubeServer = "127.0.0.1:6443"
 const (
 	roleServer = "server"
 	roleAgent  = "agent"
-	kubeAlone  = `docker: true
-disable: [traefik, metrics-server]
+	kubeAlone  = "docker: true\n" + ofServer
+	ofServer   = `disable: [traefik, gateway-api-crd, metrics-server]
 write-kubeconfig-mode: "0644"`
 )
 

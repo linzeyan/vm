@@ -241,8 +241,7 @@ const (
 	kubeOfCluster = `node-ip: %s
 flannel-iface: %s
 advertise-address: %s
-disable: [traefik, metrics-server]
-write-kubeconfig-mode: "0644"`
+` + ofServer
 	kubeOfAgent = `server: https://%s:6443
 token: %s
 node-ip: %s

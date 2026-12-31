@@ -37,6 +37,7 @@ fetch() { # URL, file
 
 mkdir -p /etc/rancher/k3s/config.yaml.d
 (umask 077 && echo "$config" >/etc/rancher/k3s/config.yaml.d/vm.yaml)
+[ "$role" = agent ] || chmod 644 /etc/rancher/k3s/config.yaml.d/vm.yaml
 [ -x /usr/bin/curl ] || apk --wait 600 add curl
 if ! [ -x $bin ]; then
   mkdir -p /usr/local/bin

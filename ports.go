@@ -53,6 +53,19 @@ func listeningPorts(report string) map[int]int {
 	return ports
 }
 
+// portsOfKubernetes are for its own parts. 6443 is not one of them: programs on Windows can use it.
+var portsOfKubernetes = []int{6444, 10010, 10248, 10249, 10250, 10256, 10257, 10258, 10259}
+
+// wantedPorts returns where each port of Windows leads in the machine.
+func (m *Machine) wantedPorts(report string) map[int]int {
+	want := listeningPorts(report)
+	if m.Kubernetes || m.Cluster != "" {
+		maps.DeleteFunc(want, func(port, _ int) bool { return slices.Contains(portsOfKubernetes, port) })
+	}
+	maps.Copy(want, m.Ports)
+	return want
+}
+
 // forwardPorts makes every port of the machine available at localhost on Windows, until the connection ends.
 func (m *Machine) forwardPorts(client *ssh.Client) error {
 	os.Remove(m.path(portsFile))
@@ -68,8 +81,7 @@ func (m *Machine) forwardPorts(client *ssh.Client) error {
 			f.close()
 		}
 	}()
-	hasNames := func(m *Machine) bool { return m.Docker || m.Kubernetes }
-	byHand, wantNames := m.Ports, hasNames(m)
+	settings := m
 	var names *byName
 	for changed := true; ; waitASecond() {
 		asked := time.Now()
@@ -79,10 +91,9 @@ func (m *Machine) forwardPorts(client *ssh.Client) error {
 		}
 		logPause("the machine", time.Since(asked))
 		if now, err := openMachine(m.Name); err == nil {
-			byHand, wantNames = now.Ports, hasNames(now)
+			settings = now
 		}
-		want := listeningPorts(answer)
-		maps.Copy(want, byHand)
+		want, wantNames := settings.wantedPorts(answer), settings.Docker || settings.Kubernetes
 		if wantNames && names == nil {
 			its, end, err := m.byName(client, !m.Docker)
 			if err != nil {

@@ -837,6 +837,21 @@ func TestListeningPorts(t *testing.T) {
 	}
 }
 
+func TestPortsOfKubernetesItselfStayInTheMachine(t *testing.T) {
+	const report = "0100007F:192B 00000000:192C 00000000:280A 00000000:1F90"
+	m := &Machine{Ports: map[int]int{9000: 90}}
+	if got, want := m.wantedPorts(report), (map[int]int{6443: 6443, 6444: 6444, 10250: 10250, 8080: 8080, 9000: 90}); !reflect.DeepEqual(got, want) {
+		t.Errorf("without Kubernetes: got %v, want %v", got, want)
+	}
+	for _, m := range []*Machine{{Kubernetes: true}, {Cluster: "kube"}, {Kubernetes: true, Ports: map[int]int{10250: 10250}}} {
+		want := map[int]int{6443: 6443, 8080: 8080}
+		maps.Copy(want, m.Ports)
+		if got := m.wantedPorts(report); !reflect.DeepEqual(got, want) {
+			t.Errorf("%+v: got %v, want %v", m, got, want)
+		}
+	}
+}
+
 // Windows lets us listen at 127.0.0.1 while a program has the port at 0.0.0.0, and then localhost leads to us instead of to it.
 func TestPortsOfWindowsProgramsAreLeftAlone(t *testing.T) {
 	const ipv6Only = 27
