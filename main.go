@@ -221,6 +221,8 @@ func run(args []string) (int, error) {
 		return 0, client.Close()
 	case "helper":
 		return 0, m.help()
+	case "connect":
+		return 0, m.connect()
 	case "stop":
 		return 0, m.stop(force)
 	case "rm":

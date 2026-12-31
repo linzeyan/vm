@@ -63,7 +63,6 @@ var systems = []system{
 		first: `[ -x /bin/bash ] || {
 			deluser --remove-home alpine
 			apk add -q bash sudo
-			echo AllowTcpForwarding yes >/etc/ssh/sshd_config.d/vm.conf
 			sed -i s/^timeout=.*/timeout=1/ /etc/update-extlinux.conf && update-extlinux
 		}`,
 	},

@@ -35,7 +35,8 @@ type forwarding struct {
 
 const portsFile = "ports.json"
 
-// listeningPorts leaves out programs that cannot be reached at localhost, the SSH server we use ourselves, and LLMNR.
+// listeningPorts leaves out programs that cannot be reached at localhost, the SSH server of the system, which only the
+// user can open to Windows, and LLMNR.
 func listeningPorts(report string) map[int]int {
 	ports := map[int]int{}
 	for entry := range strings.FieldsSeq(report) {

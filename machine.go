@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -30,7 +31,7 @@ type Machine struct {
 	CPUs     int    `json:"cpus"`
 	MemoryMB int    `json:"memoryMB"`
 	DiskGB   int    `json:"diskGB"`
-	SSHPort  int    `json:"sshPort"`
+	SSHPort  int    `json:"sshPort,omitzero"` // the port for logins of a machine that vm 0.3.3 or older made, until givePortUp
 	Drive    string `json:"drive"`
 
 	Ports map[int]int `json:"ports,omitzero"` // Windows to machine, only what the user added
@@ -210,13 +211,37 @@ func (m *Machine) start() (*ssh.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := setUp(client); err != nil {
+	if err := m.setUp(client); err != nil {
 		tell("warning", "%s cannot use C:\\ and Windows programs: %v", m.Name, err)
+	} else if booted && m.SSHPort != 0 {
+		if err := m.givePortUp(); err != nil {
+			tell("warning", "%s still has a port open for logins: %v", m.Name, err)
+		}
 	}
 	if booted {
 		tell("ready", "%s is ready after %.0f s", m.Name, time.Since(begin).Seconds())
 	}
 	return client, nil
+}
+
+// givePortUp ends the use of the port for logins. It is closed from the next start on.
+func (m *Machine) givePortUp() error {
+	without := *m
+	without.SSHPort = 0
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := without.dial(ctx)
+	if err != nil {
+		return err
+	}
+	client.Close()
+	unlock, err := m.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	m.SSHPort = 0
+	return m.save()
 }
 
 func (m *Machine) powerOn() (booted bool, err error) {
@@ -233,7 +258,7 @@ func (m *Machine) powerOn() (booted bool, err error) {
 		return false, err
 	}
 	m.compactOrWarn()
-	if !portFree(m.SSHPort) {
+	if m.SSHPort != 0 && !portFree(m.SSHPort) {
 		if m.SSHPort, err = freePort(); err != nil {
 			return false, err
 		}
@@ -255,28 +280,46 @@ func (m *Machine) waitForLogin() (*ssh.Client, error) {
 	if m.emulated() {
 		limit = 15 * time.Minute
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	ctx, giveUp := context.WithCancelCause(ctx)
+	defer giveUp(nil)
+	go m.watchStart(ctx, giveUp)
+
 	var last error
-	alive := time.Now()
-	for begin := time.Now(); time.Since(begin) < limit; time.Sleep(500 * time.Millisecond) {
-		client, err := m.dial()
+	for ctx.Err() == nil {
+		client, err := m.dial(ctx)
 		if err == nil {
 			return client, nil
 		}
-		last = err
-		if !m.running() {
-			return nil, m.memoryOr(problemf("interrupted", "%s stopped while starting: %s", m.Name, m.qemuLog()))
-		}
-		if m.diskFull() {
-			return nil, problemf("disk full", "%s cannot write to its disk file and waits: make space on the disk of Windows and it goes on", m.Name)
-		}
-		if m.emulated() || !m.waitsForCPU() {
-			alive = time.Now()
-		}
-		if time.Since(alive) > 10*time.Second {
-			return nil, errCPUsHang
+		if ctx.Err() == nil {
+			last = err
+			time.Sleep(500 * time.Millisecond)
 		}
 	}
+	if err := context.Cause(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		return nil, err
+	}
 	return nil, fmt.Errorf("%s is running but does not accept logins (%w), see %s", m.Name, last, m.path("serial.log"))
+}
+
+// watchStart ends the wait for a login when the machine cannot get there.
+func (m *Machine) watchStart(ctx context.Context, giveUp context.CancelCauseFunc) {
+	alive := time.Now()
+	for range time.Tick(time.Second) {
+		switch {
+		case ctx.Err() != nil:
+			return
+		case !m.running():
+			giveUp(m.memoryOr(problemf("interrupted", "%s stopped while starting: %s", m.Name, m.qemuLog())))
+		case m.diskFull():
+			giveUp(problemf("disk full", "%s cannot write to its disk file and waits: make space on the disk of Windows and it goes on", m.Name))
+		case m.emulated() || !m.waitsForCPU():
+			alive = time.Now()
+		case time.Since(alive) > 10*time.Second:
+			giveUp(errCPUsHang)
+		}
+	}
 }
 
 var errCPUsHang = errors.New("the other CPUs of the machine do not start")
@@ -409,9 +452,6 @@ func freePort() (int, error) {
 }
 
 func portFree(port int) bool {
-	if port == 0 {
-		return false
-	}
 	l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
 		return false

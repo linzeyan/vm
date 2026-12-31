@@ -1,10 +1,15 @@
 # Runs inside the machine after every start, as the login user. Quick when there is nothing left to do.
-# The caller sets run to the path of vm-run, and sends that program.
+# The caller sets run to the path of vm-run and key to the one it logs in with, and sends that program.
 exec 9>/tmp/vm-setup.lock && flock 9 || exit 1
 if [ -x "$run" ]; then
   cat >/dev/null
 else
   sudo sh -c 'rm -f /usr/local/lib/vm-run-*; cat >$0.part && chmod 755 $0.part' "$run" || exit 1
+  # Logins do not need the SSH server of the system, but in an old machine this one went through it.
+  sudo sh -c 'mkdir -p /etc/vm && cd /etc/vm || exit
+    [ -e host_ed25519 ] || install -m 600 /etc/ssh/ssh_host_ed25519_key host_ed25519
+    [ -e authorized_keys ] || echo "$1" >authorized_keys
+    exec "$0" --install' "$run.part" "$key" || exit 1
 fi
 if ! [ -x /usr/bin/sshfs ]; then
   cloud-init status --wait >/dev/null || cloud-init status --long

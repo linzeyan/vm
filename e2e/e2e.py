@@ -793,6 +793,7 @@ def system(name):
         vm("rm", name, "--yes")
         return
     check("ls shows the system", re.search(rf"^{name} +{name} +running", vm("ls")[1], re.M), vm("ls"))
+    check("nothing in it listens at port 22", sh(AT_22) == "0", sh("cat /proc/net/tcp /proc/net/tcp6"))
     out = sh(". /etc/os-release; echo $ID $(id -un) $(id -u) $(id -g) $(sudo id -un) $(uname -n) $SHELL $(nproc)")
     check("a user of our own with sudo and bash", out == f"{SYSTEMS[name]} {USER} 1000 1000 root {name} /bin/bash 2", out)
     size = "df -k / | awk 'NR==2 {print int($2 / 1048576)}'"
@@ -842,6 +843,7 @@ def system(name):
     code, _, seen = notices("start", name)
     check(f"start ({time.time() - t:.0f} s)", code == 0 and [n["event"] for n in seen] == ["starting", "ready"], seen)
     check("/mnt/c and Windows programs after that", sh(f"cat {LINUX_HOME}/shared/from-windows; echo; cmd.exe /c echo again").split() == ["hello", "again"])
+    check("still nothing listens at port 22", sh(AT_22) == "0", sh("cat /proc/net/tcp /proc/net/tcp6"))
     vm("rm", name, "--yes")
 
 
@@ -854,10 +856,55 @@ def wait_gone(name):
     return left
 
 
-def ssh_config():
-    r = run(["/mnt/c/Windows/System32/OpenSSH/ssh.exe", "-F", f"{WINDOWS_HOME}\\.ssh\\config", "-o", "BatchMode=yes", f"vm-{VM}", "hostname"], text=True, timeout=30)
+AT_22 = "awk '$4 == \"0A\" && $2 ~ /:0016$/' /proc/net/tcp /proc/net/tcp6 | wc -l"
+
+
+def ssh():
+    def ssh_exe():
+        return run(["/mnt/c/Windows/System32/OpenSSH/ssh.exe", "-F", f"{WINDOWS_HOME}\\.ssh\\config", "-o", "BatchMode=yes", f"vm-{VM}", "hostname"], env=ENV, text=True, timeout=60)
+
+    r = ssh_exe()
     check(f"ssh vm-{VM} works, as VS Code does it", r.stdout.strip() == VM, r.stderr)
     check("the user's own SSH config is kept", "Host mine" in read(f"{HOME}/.ssh/config"), read(f"{HOME}/.ssh/config"))
+    known = read(f"{HOME}/.config/vm/known_hosts")
+    check("the config folder has the public key of the machine", re.search(rf"^vm-{VM} ssh-ed25519 \S+$", known, re.M), known)
+    seen = at_once(12, "run", VM, "echo in")
+    check("many log in at the same time", len(seen) > 5 and all(out.strip() == "in" for _, out, _ in seen), seen)
+
+    check("nothing in the machine listens at port 22", vm("shell", VM, AT_22)[1] == "0", vm("shell", VM, "ss -ltn"))
+    vm("shell", VM, "echo AllowUsers nobody | sudo tee /etc/ssh/sshd_config.d/own.conf; rm -rf ~/.ssh; sudo systemctl enable --now ssh")
+    out = vm("shell", VM, AT_22)
+    check("the user can run an SSH server, which does not have to let us in", int(out[1]) > 0 and ssh_exe().stdout.strip() == VM, out)
+    vm("port", VM, "28022:22")
+    banner = run(["/mnt/c/Windows/System32/curl.exe", "-s", "-m", "2", "telnet://localhost:28022"]).stdout
+    check("and can open it to Windows", banner.startswith(b"SSH-2.0-") and "localhost:22 " not in vm("port", VM)[1], (banner, vm("port", VM)))
+    vm("port", VM, "28022", "--remove")
+    vm("shell", VM, "sudo systemctl disable --now ssh.service ssh.socket; sudo rm /etc/ssh/sshd_config.d/own.conf")
+
+
+def old_machine():
+    """vm 0.3.3 and older logged in through a port of Windows, to the SSH server of the system. Makes the machine like that."""
+    folder = f"{DATA}/machines/{VM}"
+
+    def saved_port():
+        return json.loads(read(f"{folder}/vm.json")).get("sshPort")
+
+    def open_port():
+        out = run(["/mnt/c/Windows/System32/netstat.exe", "-ano", "-p", "TCP"]).stdout.decode(errors="replace")
+        return re.search(rf"127\.0\.0\.1:28222 .*LISTENING +{read(f'{folder}/pid')}\s", out) is not None
+
+    vm("shell", VM, "mkdir -p ~/.ssh; cat /etc/vm/authorized_keys > ~/.ssh/authorized_keys; sudo install -m 600 /etc/vm/host_ed25519 /etc/ssh/ssh_host_ed25519_key; "
+       "sudo systemctl enable ssh; sudo systemctl disable vm-login; sudo rm -r /etc/vm /etc/systemd/system/vm-login.service /usr/local/lib/vm-*; sync")
+    vm("stop", VM)
+    settings, seed = json.loads(read(f"{folder}/vm.json")), read(f"{folder}/seed/user-data")
+    write(f"{folder}/vm.json", json.dumps(settings | {"sshPort": 28222}))
+    write(f"{folder}/seed/user-data", "#cloud-config\n" + json.dumps(json.loads(seed.split("\n", 1)[1]) | {"bootcmd": []}))
+    code, _, seen = notices("start", VM)
+    check("an old machine is changed when it starts", code == 0 and [n["event"] for n in seen] == ["starting", "ready"] and saved_port() is None and open_port(), (code, seen, saved_port(), open_port()))
+    vm("stop", VM)
+    code, _, seen = notices("start", VM)
+    check("and has no port open from then on", code == 0 and [n["event"] for n in seen] == ["starting", "ready"] and not open_port() and vm("shell", VM, "cmd.exe /c ver")[1].startswith("Microsoft"), (code, seen, open_port()))
+    check("its own SSH server stays on", int(vm("shell", VM, AT_22)[1]) > 0)
 
 
 def main():
@@ -944,7 +991,7 @@ def main():
     drive_v()
     no_space()
     windows_programs()
-    ssh_config()
+    ssh()
     helpers = tasks("vm-e2e.exe")
     check("one helper process", len(helpers) == 1, helpers)
     for pid in helpers:
@@ -982,13 +1029,15 @@ def main():
     login_shell()
     power()
     updates()
+    old_machine()
     handles()
 
     code, _, err = vm("rm", VM, stdin=b"n\n")
     check("rm asks first", code == 1 and os.path.isdir(f"{DATA}/machines/{VM}"), err)
     code, _, err = vm("rm", VM, "--yes")
     check("rm deletes the machine", code == 0 and qemus() == before and not os.path.exists(f"{DATA}/machines/{VM}"), err)
-    check("nothing is left running, ssh forgets the machine", not tasks("vm-e2e.exe") and VM not in read(f"{DATA}/ssh_config"), tasks("vm-e2e.exe"))
+    forgotten = f"vm-{VM}" not in read(f"{DATA}/ssh_config") + read(f"{HOME}/.config/vm/known_hosts")
+    check("nothing is left running, ssh forgets the machine", not tasks("vm-e2e.exe") and forgotten, tasks("vm-e2e.exe"))
 
 
 def handles():

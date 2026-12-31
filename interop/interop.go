@@ -22,6 +22,18 @@ const DriveFile = "/run/vm/drive"
 // It prints the names of those that change later.
 const Watch = "--watch"
 
+// Install makes vm-run install itself as the service that answers at the Line.
+const Install = "--install"
+
+// Line is in the machine, a serial line to vm.exe. Through it vm.exe sends a port for each login, one on every line, and
+// the machine connects to that port of Windows.
+const Line = "/dev/virtio-ports/" + LineName
+
+const LineName = "vm"
+
+// Windows is the address that the localhost of Windows has in the machine.
+const Windows = "10.0.2.2"
+
 const (
 	Read    = "read"
 	Listed  = "listed" // a folder, which can stay open in a window

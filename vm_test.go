@@ -292,12 +292,13 @@ func TestSeedHoldsBothKeys(t *testing.T) {
 	}
 	var seed struct {
 		Users []struct {
-			Name string   `json:"name"`
-			Keys []string `json:"ssh_authorized_keys"`
+			Name string `json:"name"`
 		} `json:"users"`
-		Host struct {
-			Private string `json:"ed25519_private"`
-		} `json:"ssh_keys"`
+		Files []struct {
+			Path        string `json:"path"`
+			Content     string `json:"content"`
+			Permissions string `json:"permissions"`
+		} `json:"write_files"`
 	}
 	if err := json.Unmarshal([]byte(body), &seed); err != nil {
 		t.Fatal(err)
@@ -312,13 +313,61 @@ func TestSeedHoldsBothKeys(t *testing.T) {
 	if seed.Users[0].Name != "me" {
 		t.Errorf("the user is %q", seed.Users[0].Name)
 	}
+	host, accepted := seed.Files[0], seed.Files[1]
 	login, _ := os.ReadFile(m.path(loginKey))
-	if public(login) != seed.Users[0].Keys[0] {
+	if public(login) != accepted.Content || accepted.Path != "/etc/vm/authorized_keys" {
 		t.Error("the login key is not the one the machine accepts")
 	}
 	pinned, _ := os.ReadFile(m.path(hostKey))
-	if public([]byte(seed.Host.Private)) != string(pinned) {
-		t.Error("the pinned host key is not the one the machine gets")
+	if public([]byte(host.Content)) != string(pinned) || host.Path != "/etc/vm/host_ed25519" || host.Permissions != "0600" {
+		t.Error("the pinned host key is not the one the machine gets, or others in the machine can read it")
+	}
+	if b, _ := os.ReadFile(m.path("seed/vm-run")); !bytes.Equal(b, vmRun) {
+		t.Error("the machine does not get the program that answers us")
+	}
+}
+
+// QEMU and the machine, seen from vm.exe: the port that comes through the line is called, or QEMU ends.
+func TestMachineCallsBack(t *testing.T) {
+	useTempHome(t)
+	m := &Machine{Name: "dev"}
+	if err := os.MkdirAll(m.path(""), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("unix", m.path(sshSocket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	var port string
+	go func() {
+		line, _ := l.Accept()
+		port, _ = bufio.NewReader(line).ReadString('\n')
+		port = strings.TrimSpace(port)
+		c, err := net.Dial("tcp", "127.0.0.1:"+port)
+		if err == nil {
+			fmt.Fprint(c, "SSH")
+			c.Close()
+		}
+		line, _ = l.Accept()
+		line.Close()
+	}()
+
+	c, err := m.reach(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := io.ReadAll(c); string(b) != "SSH" {
+		t.Errorf("the machine said %q", b)
+	}
+	if c, err := net.Dial("tcp", "127.0.0.1:"+port); err == nil {
+		c.Close()
+		t.Error("the port is still open")
+	}
+
+	begin := time.Now()
+	if _, err := m.reach(t.Context()); err == nil || time.Since(begin) > 5*time.Second {
+		t.Errorf("QEMU has ended, noticed after %v: %v", time.Since(begin), err)
 	}
 }
 
@@ -445,8 +494,31 @@ func TestPortInUseIsNoticed(t *testing.T) {
 	if !portFree(port) {
 		t.Error("a free port counts as in use")
 	}
-	if portFree(0) {
-		t.Error("a new machine has no port yet")
+}
+
+// ssh.exe and VS Code take what is written here. The config folder keeps the public key of every machine.
+func TestSSHConfigLeadsThroughUs(t *testing.T) {
+	useTempHome(t)
+	for _, name := range []string{"dev", "work"} {
+		m := &Machine{Name: name, User: "me"}
+		if err := errors.Join(m.writeSeed(""), m.save()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeSSHConfig(); err != nil {
+		t.Fatal(err)
+	}
+	config, _ := os.ReadFile(filepath.Join(dataDir(), "ssh_config"))
+	known, _ := os.ReadFile(filepath.Join(configDir(), "known_hosts"))
+	exe, _ := os.Executable()
+	for _, name := range []string{"dev", "work"} {
+		if want := fmt.Sprintf("Host vm-%s\n  ProxyCommand \"%s\" connect %[1]s\n", name, filepath.ToSlash(exe)); !strings.Contains(string(config), want) {
+			t.Errorf("no %q in\n%s", want, config)
+		}
+		key, _ := os.ReadFile((&Machine{Name: name}).path(hostKey))
+		if want := "vm-" + name + " " + string(key); !strings.Contains(string(known), want) {
+			t.Errorf("no %q in\n%s", want, known)
+		}
 	}
 }
 

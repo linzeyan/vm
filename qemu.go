@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -15,11 +16,20 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+
+	"vm/interop"
 )
 
-const qmpSocket = "qmp.sock"
+const (
+	qmpSocket = "qmp.sock"
+	sshSocket = "ssh.sock"
+)
 
 func (m *Machine) launch(qemu string) error {
+	network := "user,model=virtio-net-pci"
+	if m.SSHPort != 0 {
+		network += fmt.Sprintf(",hostfwd=tcp:127.0.0.1:%d-:22", m.SSHPort)
+	}
 	cmd := exec.Command(filepath.Join(qemu, qemuProgram),
 		"-name", m.Name, "-L", m.firmware(qemu),
 		"-accel", "whpx", "-accel", "tcg,tb-size=256", "-cpu", "max",
@@ -27,7 +37,9 @@ func (m *Machine) launch(qemu string) error {
 		"-object", "main-loop,id=main-loop,thread-pool-min=64",
 		"-drive", "id=disk,if=virtio,file="+diskFile+",format=qcow2,discard=unmap,werror=stop",
 		"-drive", "if=virtio,format=raw,read-only=on,file.driver=vvfat,file.dir=seed,file.label=cidata",
-		"-nic", fmt.Sprintf("user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:%d-:22", m.SSHPort),
+		"-nic", network,
+		"-device", "virtio-serial-pci", "-device", "virtserialport,chardev=ssh,name="+interop.LineName,
+		"-chardev", "socket,id=ssh,path="+sshSocket+",server=on,wait=off",
 		"-display", "none", "-monitor", "none", "-serial", "file:serial.log",
 		"-qmp", "unix:"+qmpSocket+",server=on,wait=off")
 	cmd.Dir = m.path("")
@@ -148,6 +160,16 @@ func (m *Machine) goOnIfDiskFull() {
 	}
 }
 
+// dialQEMU connects to one of the sockets that QEMU listens at, and waits while others are served.
+func (m *Machine) dialQEMU(ctx context.Context, socket string) (net.Conn, error) {
+	c, err := net.DialTimeout("unix", m.path(socket), time.Second)
+	for errors.Is(err, queueFull) && ctx.Err() == nil {
+		time.Sleep(20 * time.Millisecond)
+		c, err = net.DialTimeout("unix", m.path(socket), time.Second)
+	}
+	return c, err
+}
+
 // qmp sends one command to QEMU: https://qemu.org/docs/master/interop/qmp-spec.html
 func (m *Machine) qmp(command string, arguments map[string]any) (jsontext.Value, error) {
 	request, err := json.Marshal(map[string]any{"execute": command, "arguments": arguments})
@@ -155,11 +177,9 @@ func (m *Machine) qmp(command string, arguments map[string]any) (jsontext.Value,
 		return nil, err
 	}
 	end := time.Now().Add(5 * time.Second)
-	c, err := net.DialTimeout("unix", m.path(qmpSocket), time.Second)
-	for errors.Is(err, queueFull) && time.Now().Before(end) {
-		time.Sleep(20 * time.Millisecond)
-		c, err = net.DialTimeout("unix", m.path(qmpSocket), time.Second)
-	}
+	ctx, cancel := context.WithDeadline(context.Background(), end)
+	defer cancel()
+	c, err := m.dialQEMU(ctx, qmpSocket)
 	if err != nil {
 		return nil, err
 	}

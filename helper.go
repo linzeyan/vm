@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -88,7 +89,7 @@ func (m *Machine) help() error {
 			if err != nil {
 				return err
 			}
-			client, err := now.dial()
+			client, err := now.dial(context.Background())
 			if err != nil {
 				continue
 			}
@@ -212,14 +213,20 @@ func shareC(client *ssh.Client) error {
 }
 
 // setUp installs what the machine needs to work with Windows, and waits until C:\ is there.
-func setUp(client *ssh.Client) error {
+func (m *Machine) setUp(client *ssh.Client) error {
+	signer, err := m.signer()
+	if err != nil {
+		return err
+	}
+	key := bytes.TrimSpace(ssh.MarshalAuthorizedKey(signer.PublicKey()))
 	s, err := client.NewSession()
 	if err != nil {
 		return err
 	}
 	defer s.Close()
 	s.Stdin = bytes.NewReader(vmRun)
-	if out, err := s.CombinedOutput("bash -c " + quote("run="+installedVMRun()+"\n"+setupScript)); err != nil {
+	script := fmt.Sprintf("run=%s\nkey=\"%s\"\n%s", installedVMRun(), key, setupScript)
+	if out, err := s.CombinedOutput("bash -c " + quote(script)); err != nil {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil

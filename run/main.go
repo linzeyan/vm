@@ -1,7 +1,7 @@
 //go:build linux
 
 // Command vm-run runs inside the machine. Linux starts it for every .exe, and it lets Windows run that program.
-// Under the name wslpath it converts paths between Linux and Windows.
+// Under the name wslpath it converts paths between Linux and Windows, and under the name vm-login it lets vm.exe in.
 package main
 
 import (
@@ -21,23 +21,36 @@ import (
 )
 
 func main() {
-	if filepath.Base(os.Args[0]) == "wslpath" {
+	switch filepath.Base(os.Args[0]) {
+	case "wslpath":
 		os.Exit(wslpath(os.Args[1:]))
+	case "vm-login":
+		fail(logins())
 	}
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, "usage: vm-run PROGRAM.exe [ARG...]")
 		os.Exit(2)
 	}
-	if os.Args[1] == interop.Watch {
+	switch os.Args[1] {
+	case interop.Watch:
 		watch()
+		return
+	case interop.Install:
+		if err := install(); err != nil {
+			fail(err)
+		}
 		return
 	}
 	code, err := run(os.Args[1], os.Args[2:])
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "vm:", err)
-		code = 126
+		fail(err)
 	}
 	os.Exit(code)
+}
+
+func fail(err error) {
+	fmt.Fprintln(os.Stderr, "vm:", err)
+	os.Exit(126)
 }
 
 func run(program string, args []string) (int, error) {

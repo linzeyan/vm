@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,32 +19,56 @@ func writeSSHConfig() error {
 	if err != nil {
 		return err
 	}
-	slash := func(name string) string { return filepath.ToSlash(filepath.Join(dataDir(), name)) }
-	var config, known strings.Builder
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err := private(configDir(), true); err != nil {
+		return err
+	}
+	known := filepath.ToSlash(filepath.Join(configDir(), "known_hosts"))
+	file := filepath.ToSlash(filepath.Join(dataDir(), "ssh_config"))
+	var config, keys strings.Builder
 	for _, m := range all {
 		key, err := os.ReadFile(m.path(hostKey))
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(&known, "vm-%s %s", m.Name, key)
+		fmt.Fprintf(&keys, "vm-%s %s", m.Name, key)
 		fmt.Fprintf(&config, `Host vm-%[1]s
-  HostName 127.0.0.1
-  Port %[2]d
+  ProxyCommand "%[2]s" connect %[1]s
   User %[3]s
   IdentityFile "%[4]s"
   IdentitiesOnly yes
-  HostKeyAlias vm-%[1]s
   UserKnownHostsFile "%[5]s"
 
-`, m.Name, m.SSHPort, m.User, filepath.ToSlash(m.path(loginKey)), slash("known_hosts"))
+`, m.Name, strings.ReplaceAll(filepath.ToSlash(exe), "%", "%%"), m.User, filepath.ToSlash(m.path(loginKey)), known)
 	}
-	if err := os.WriteFile(slash("known_hosts"), []byte(known.String()), 0o600); err != nil {
+	if err := os.WriteFile(known, []byte(keys.String()), 0o600); err != nil {
 		return err
 	}
-	if err := os.WriteFile(slash("ssh_config"), []byte(config.String()), 0o600); err != nil {
+	if err := os.WriteFile(file, []byte(config.String()), 0o600); err != nil {
 		return err
 	}
-	return includeInUserConfig(slash("ssh_config"))
+	return includeInUserConfig(file)
+}
+
+// connect passes its input and output on to the SSH server in the machine. ssh.exe runs it for vm-NAME.
+func (m *Machine) connect() error {
+	c, err := m.reach(context.Background())
+	if err != nil && !m.running() {
+		return problemf("off", "%s is off", m.Name)
+	}
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	go func() {
+		io.Copy(c, os.Stdin)
+		c.(*net.TCPConn).CloseWrite()
+	}()
+	_, err = io.Copy(os.Stdout, c)
+	return err
 }
 
 func includeInUserConfig(file string) error {
