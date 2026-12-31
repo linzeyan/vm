@@ -85,6 +85,7 @@ func (m *Machine) help() error {
 	heedCtrlC()
 	go m.goOnAfterDiskFull()
 	go keepUpdated()
+	go m.connectMachines()
 	d := &drive{machine: m, files: guestFiles{used: make(chan string, 1000)}}
 	for {
 		for ; m.running(); time.Sleep(500 * time.Millisecond) {

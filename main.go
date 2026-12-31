@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"cmp"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -35,6 +36,12 @@ const usage = `vm runs Linux machines on Windows.
   vm port NAME             show the ports of the machine that Windows reaches at localhost, all of them by itself
   vm port NAME 8080:80     let localhost:8080 lead to port 80 as well; undo it with: vm port NAME 8080 --remove
   vm docker NAME on|off    install Docker in the machine and start it, or stop it
+  vm kubernetes NAME on|off
+                           the same for Kubernetes, which uses the images and containers of that Docker
+  vm cluster NAME new [--nodes 3] [--os ubuntu] [--cpu 1] [--mem 3G] [--disk 20G] [MACHINE...]
+                           make a Kubernetes cluster of these machines, and of new ones like this until there are enough
+  vm cluster NAME start|stop|rm
+                           rm deletes the machines that were made for it, and takes Kubernetes out of the others
   vm rm NAME [--yes]       delete a machine and everything in it
   vm qemu                  show which QEMU runs the machines
   vm qemu download|PATH    download it, or use the one in a folder that you have
@@ -42,7 +49,8 @@ const usage = `vm runs Linux machines on Windows.
   vm version
 
   vm --json COMMAND...     for programs: ls, port, qemu and version print JSON, and every line on stderr is a JSON object;
-                           there is also: vm --json watch, and vm --json docker NAME with watch, logs CONTAINER... or pull IMAGE
+                           there is also: vm --json watch; vm --json docker NAME with watch, logs CONTAINER..., files CONTAINER PATH
+                           or pull IMAGE; and vm --json kubernetes NAME with watch or logs NAMESPACE POD CONTAINER...
 `
 
 var errUsage = problemf("usage", "usage")
@@ -140,7 +148,12 @@ func run(args []string) (int, error) {
 		}
 		defer client.Close()
 		return m.shell(client, commandLine(args[1:]), os.Stdin, os.Stdout)
-	case "set", "port", "docker":
+	case "cluster":
+		if len(args) < 2 {
+			return 2, errUsage
+		}
+		return 0, clusterCommand(args[0], args[1], args[2:])
+	case "set", "port", "docker", "kubernetes":
 		if len(args) == 0 {
 			return 2, errUsage
 		}
@@ -153,6 +166,8 @@ func run(args []string) (int, error) {
 			return 0, m.port(args[1:])
 		case "docker":
 			return 0, m.docker(args[1:])
+		case "kubernetes":
+			return 0, m.kubernetes(args[1:])
 		}
 		return 0, m.set(args[1:])
 	case "new":
@@ -161,7 +176,7 @@ func run(args []string) (int, error) {
 			m.Name, args = args[0], args[1:]
 		}
 		var path string
-		flags, err := m.sizeFlags(args, smallestDiskGB, &path)
+		flags, err := m.sizeFlags(args, smallestDiskGB, m.newFlags(&path))
 		if err != nil {
 			return 1, err
 		}
@@ -235,6 +250,9 @@ func run(args []string) (int, error) {
 	case "rm":
 		if !yes && !confirm(fmt.Sprintf("Delete %s and everything in it?", m.Name)) {
 			return 1, errors.New("nothing deleted")
+		}
+		if m.Cluster != "" && m.Kubernetes {
+			return 1, problemf("cluster", "%s has the server of the cluster %s, delete all of it: vm cluster %s rm", m.Name, m.Cluster, m.Cluster)
 		}
 		return 0, m.remove()
 	}
@@ -353,11 +371,24 @@ type status struct {
 	Script string `json:"script"`
 	Folder string `json:"folder"`
 	Docker bool   `json:"docker"`
-	Load   int    `json:"load,omitzero"` // of all its CPUs together, in percent, only from watch
-	HeldMB int    `json:"heldMB,omitzero"`
+
+	Kubernetes bool   `json:"kubernetes"` // whether its server runs here
+	Cluster    string `json:"cluster"`
+	Made       bool   `json:"madeForCluster"` // it goes together with the cluster
+
+	Load   int `json:"load,omitzero"` // of all its CPUs together, in percent, only from watch
+	HeldMB int `json:"heldMB,omitzero"`
 
 	Ports []forwarding `json:"ports,omitzero"`
 	Names bool         `json:"names,omitzero"` // whether names like web.localhost lead to its containers, only from watch
+}
+
+func (m *Machine) newFlags(script *string) func(*flag.FlagSet) {
+	return func(flags *flag.FlagSet) {
+		flags.StringVar(script, "init", "", "")
+		flags.StringVar(&m.System, "os", m.System, "")
+		flags.StringVar(&m.User, "user", m.User, "")
+	}
 }
 
 // outside is what can be told without QEMU.
@@ -365,6 +396,7 @@ func (m *Machine) outside() status {
 	return status{
 		Name: m.Name, System: m.System, State: "stopped", CPUs: m.CPUs, MemoryMB: m.MemoryMB, UsedGB: m.diskUsedGB(), DiskGB: m.DiskGB,
 		Init: m.initState(), User: m.User, Script: m.InitScript, Folder: m.path(""), Docker: m.Docker,
+		Kubernetes: m.Kubernetes, Cluster: m.Cluster, Made: m.Made,
 	}
 }
 

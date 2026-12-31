@@ -1,0 +1,81 @@
+# Runs inside the machine as root. "on USER" installs k3s if it is not there and starts it, "off" stops it with all that runs
+# in it, "remove" deletes it. The caller sets role to server or agent, and config to its settings.
+set -e
+exec 9>/run/vm-kube.lock
+flock 9
+bin=/usr/local/bin/k3s
+service=k3s
+[ "$role" = server ] || service=k3s-agent
+case $1 in
+off)
+  if [ -d /run/systemd/system ]; then
+    systemctl disable --now $service
+  else
+    rc-update -q del $service default
+    rc-service -q $service stop
+  fi
+  k3s-killall.sh
+  [ ! -x /usr/bin/docker ] || docker ps -aq --filter label=io.kubernetes.pod.uid | xargs -r docker rm -f
+  exit
+  ;;
+remove)
+  [ ! -x /usr/local/bin/$service-uninstall.sh ] || $service-uninstall.sh
+  rm -rf /etc/rancher /var/lib/rancher
+  exit
+  ;;
+esac
+
+fetch() { # URL, file
+  size=$(curl -fsSLI --retry 3 "$1" | tr -d '\r' | awk 'tolower($1) == "content-length:" {n = $2} END {print n + 0}')
+  curl -fsSL --retry 3 -o "$2" "$1" &
+  while kill -0 $! 2>/dev/null; do
+    [ "$size" = 0 ] || [ ! -e "$2" ] || echo "dlstatus:k3s:$(($(stat -c %s "$2") * 100 / size))"
+    sleep 1
+  done
+  wait $!
+}
+
+mkdir -p /etc/rancher/k3s/config.yaml.d
+(umask 077 && echo "$config" >/etc/rancher/k3s/config.yaml.d/vm.yaml)
+[ -x /usr/bin/curl ] || apk --wait 600 add curl
+if ! [ -x $bin ]; then
+  mkdir -p /usr/local/bin
+  if [ -s $bin.new ]; then
+    mv $bin.new $bin.part
+  else
+    version=$(curl -fsS --retry 3 -o /dev/null -w '%{redirect_url}' https://update.k3s.io/v1-release/channels/stable)
+    from=https://github.com/k3s-io/k3s/releases/download/${version##*/}
+    echo "Downloading $from/k3s"
+    sum=$(curl -fsSL --retry 3 "$from/sha256sum-amd64.txt" | awk '$2 == "k3s" {print $1}')
+    fetch "$from/k3s" $bin.part
+    echo "$sum  $bin.part" | sha256sum -c
+  fi
+  chmod 755 $bin.part
+  mv $bin.part $bin
+fi
+installed=/etc/rancher/k3s/vm-installed
+if ! [ -e $installed ]; then
+  . /etc/os-release
+  case $ID in
+  rocky | almalinux) dnf -y install "kernel-modules-extra-$(uname -r)" || dnf -y install kernel-modules-extra ;;
+  esac
+  curl -fsSL --retry 3 -o /tmp/k3s-install.sh https://get.k3s.io
+  INSTALL_K3S_SKIP_DOWNLOAD=binary INSTALL_K3S_SKIP_START=true sh /tmp/k3s-install.sh "$role"
+  rm /tmp/k3s-install.sh
+  touch $installed
+fi
+if [ -d /run/systemd/system ]; then
+  systemctl enable $service
+  systemctl restart $service
+else
+  rc-update -q add $service default
+  rc-service -q $service restart 9>&-
+fi
+[ "$role" = server ] || exit 0
+echo "Waiting for Kubernetes"
+timeout 600 sh -c 'until k3s kubectl get --raw /readyz >/dev/null 2>&1; do sleep 1; done'
+home=$(eval echo "~$2")
+if ! [ -e "$home/.kube/config" ]; then
+  install -d -o "$2" -g "$2" "$home/.kube"
+  ln -sf /etc/rancher/k3s/k3s.yaml "$home/.kube/config"
+fi

@@ -38,6 +38,7 @@ func answers(t *testing.T, name string) (address string) {
 func TestNamesLeadToContainers(t *testing.T) {
 	leads := map[string]string{
 		"172.17.0.2:80": answers(t, "web"), "172.18.0.2:3000": answers(t, "api"), "127.0.0.1:8080": answers(t, "machine"),
+		"10.43.0.9:8080": answers(t, "service"),
 	}
 	all := []container{
 		{Name: "Web", State: "running", ip: "172.17.0.2", webPort: 80},
@@ -48,6 +49,9 @@ func TestNamesLeadToContainers(t *testing.T) {
 	}
 	n := &byName{
 		containers: func() ([]container, error) { return all, nil },
+		services: func() ([]service, error) {
+			return []service{{Name: "web", Namespace: "default", Ports: []int{443, 8080}, Address: "web.default.k8s.localhost", ip: "10.43.0.9"}}, nil
+		},
 		dial: func(network, address string) (net.Conn, error) {
 			if to, ok := leads[address]; ok {
 				return net.Dial(network, to)
@@ -82,7 +86,9 @@ func TestNamesLeadToContainers(t *testing.T) {
 		{"localhost", 8080, "200 machine localhost /a?b body"},
 		{"localhost", 0, "502 Nothing in the machine listens on port 80"},
 		{"db.localhost", 8080, "502 db does not say which port has a web page"},
-		{"slow.localhost", 8080, "502 slow does not answer on port 80 yet"},
+		{"slow.localhost", 8080, "502 slow does not answer at 172.17.0.4:80 yet"},
+		{"web.default.k8s.localhost", 0, "200 service web.default.k8s.localhost /a?b body"},
+		{"db.default.k8s.localhost", 0, "502 No service with a web page is called db.default.k8s"},
 		{"old.localhost", 8080, "502 No container that runs is called old"},
 	} {
 		target <- c.target

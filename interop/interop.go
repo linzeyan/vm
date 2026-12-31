@@ -28,6 +28,15 @@ const Install = "--install"
 // ShowFiles makes vm-run print Files: what is at a path, for the process with that number. A container has files of its own.
 const ShowFiles = "--files"
 
+// JoinLAN makes vm-run give a network card that was plugged in its address.
+const JoinLAN = "--lan"
+
+// A network card that leads to other machines ends with the number of its machine, and so does its address.
+const (
+	LANCard    = "52:54:00:76:6d:"
+	LANAddress = "198.19.0."
+)
+
 // Files is a folder with what is in it, or a file.
 type Files struct {
 	Path    string  `json:"path"`

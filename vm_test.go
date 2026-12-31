@@ -1121,13 +1121,13 @@ func TestProgramsGetOneNoticePerLine(t *testing.T) {
 func TestSizeOptions(t *testing.T) {
 	var script string
 	m := Machine{CPUs: 2, MemoryMB: 2048, DiskGB: 20}
-	flags, err := m.sizeFlags(strings.Fields("--cpu 1 --mem 1536M --disk 40G --user me --init a.sh -- sh -c x"), smallestDiskGB, &script)
+	flags, err := m.sizeFlags(strings.Fields("--cpu 1 --mem 1536M --disk 40G --user me --init a.sh -- sh -c x"), smallestDiskGB, m.newFlags(&script))
 	if err != nil || m.User != "me" || m.CPUs != 1 || m.MemoryMB != 1536 || m.DiskGB != 40 || script != "a.sh" || strings.Join(flags.Args(), " ") != "sh -c x" {
 		t.Errorf("got %+v, %q, %v", m, script, err)
 	}
 	for _, args := range []string{"--cpu 0", "--cpu 9999", "--mem 100M", "--mem 4", "--disk 4G", "--disk 20500M", "--init", "--nothing"} {
 		m := Machine{CPUs: 2, MemoryMB: 2048, DiskGB: 20}
-		if _, err := m.sizeFlags(strings.Fields(args), smallestDiskGB, &script); err == nil {
+		if _, err := m.sizeFlags(strings.Fields(args), smallestDiskGB, m.newFlags(&script)); err == nil {
 			t.Errorf("%q was accepted", args)
 		}
 	}

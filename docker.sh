@@ -69,5 +69,5 @@ if [ -d /run/systemd/system ]; then
 else
   addgroup "$2" docker
   rc-update -q add docker default
-  rc-service -q docker start
+  rc-service -q docker start 9>&-
 fi

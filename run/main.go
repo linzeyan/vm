@@ -40,6 +40,11 @@ func main() {
 			fail(err)
 		}
 		return
+	case interop.JoinLAN:
+		if err := joinLAN(); err != nil {
+			fail(err)
+		}
+		return
 	case interop.Install:
 		if err := install(); err != nil {
 			fail(err)

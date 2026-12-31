@@ -20,6 +20,11 @@ if [ -e /etc/pam.d/sshd ]; then
   printf 'UsePAM yes\nPrintMotd no\n' >>/etc/vm/sshd_config
 fi
 
+mkdir -p /etc/udev/rules.d
+cat >/etc/udev/rules.d/80-vm.rules <<'END'
+SUBSYSTEM=="net", ATTR{address}=="52:54:00:76:6d:*", ENV{NM_UNMANAGED}="1"
+END
+
 if [ -d /run/systemd/system ]; then
   units=vm-login.service
   if [ -e /sys/fs/selinux/enforce ]; then

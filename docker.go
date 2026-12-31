@@ -52,6 +52,11 @@ func (m *Machine) docker(args []string) error {
 
 // switchDocker starts the machine if it is off.
 func (m *Machine) switchDocker(to string) error {
+	if to == "off" && m.Kubernetes && m.Cluster == "" {
+		if err := m.switchKubernetes("off"); err != nil {
+			return err
+		}
+	}
 	client, err := m.start()
 	if err != nil {
 		return err
@@ -65,7 +70,7 @@ func (m *Machine) switchDocker(to string) error {
 	if to == "on" {
 		tell("docker", "setting up Docker in %s", m.Name)
 	}
-	output := &aptOutput{to: log}
+	output := &setupOutput{to: log, code: "docker"}
 	if !asJSON {
 		output.to = io.MultiWriter(os.Stdout, log)
 	}
@@ -78,13 +83,7 @@ func (m *Machine) switchDocker(to string) error {
 		return problemf("docker", "switching Docker %s failed: %w\nOutput: %s", to, err, log.Name())
 	}
 
-	unlock, err := m.lock()
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	m.Docker = to == "on"
-	if err := m.save(); err != nil {
+	if err := m.change(func() { m.Docker = to == "on" }); err != nil {
 		return err
 	}
 	if m.Docker {
@@ -93,23 +92,24 @@ func (m *Machine) switchDocker(to string) error {
 	return nil
 }
 
-// aptOutput passes on the lines that are for people, and tells programs how far apt is.
-type aptOutput struct {
+// setupOutput passes on the lines that are for people, and tells programs how far apt or our script is.
+type setupOutput struct {
 	to   io.Writer
+	code string // what is being set up
 	rest []byte
 	last notice
 }
 
-var aptStatus = regexp.MustCompile(`^(dl|pm)status:[^:]*:([0-9]+)`)
+var setupStatus = regexp.MustCompile(`^(dl|pm)status:[^:]*:([0-9]+)`)
 
-func (o *aptOutput) Write(b []byte) (int, error) {
+func (o *setupOutput) Write(b []byte) (int, error) {
 	o.rest = append(o.rest, b...)
 	for {
 		end := bytes.IndexByte(o.rest, '\n') + 1
 		if end == 0 {
 			return len(b), nil
 		}
-		status := aptStatus.FindSubmatch(o.rest[:end])
+		status := setupStatus.FindSubmatch(o.rest[:end])
 		if status == nil {
 			if _, err := o.to.Write(o.rest[:end]); err != nil {
 				return 0, err
@@ -121,11 +121,11 @@ func (o *aptOutput) Write(b []byte) (int, error) {
 	}
 }
 
-func (o *aptOutput) tell(part, number string) {
+func (o *setupOutput) tell(part, number string) {
 	percent, _ := strconv.ParseInt(number, 10, 64)
-	now := notice{Event: "docker", Percent: &percent}
+	now := notice{Event: o.code, Percent: &percent}
 	if part == "dl" {
-		now = notice{Event: "downloading", Code: "docker", Percent: &percent}
+		now = notice{Event: "downloading", Code: o.code, Percent: &percent}
 	}
 	if o.last.Percent == nil || o.last.Event != now.Event || *o.last.Percent != percent {
 		now.send()
@@ -147,6 +147,7 @@ type container struct {
 	Name     string   `json:"name"`
 	Project  string   `json:"project"` // of Compose, and what the container is there
 	Service  string   `json:"service"`
+	Pod      string   `json:"pod"` // of Kubernetes: its namespace, the pod and what the container is there, with / between them
 	Image    string   `json:"image"`
 	ImageID  string   `json:"imageID"`
 	Created  int64    `json:"created"` // Unix time
@@ -219,6 +220,15 @@ type labels map[string]string
 
 func (l labels) project() string { return l["com.docker.compose.project"] }
 
+func (l labels) pod() string {
+	const of = "io.kubernetes."
+	switch l[of+"container.name"] {
+	case "", "POD":
+		return l[of+"container.name"]
+	}
+	return l[of+"pod.namespace"] + "/" + l[of+"pod.name"] + "/" + l[of+"container.name"]
+}
+
 func (d *dockerAPI) containers() ([]container, error) {
 	var answer []struct {
 		ID      string `json:"Id"`
@@ -241,10 +251,13 @@ func (d *dockerAPI) containers() ([]container, error) {
 	if err := d.read("/containers/json", url.Values{"all": {"1"}}, &answer); err != nil {
 		return nil, err
 	}
-	all := make([]container, len(answer))
-	for i, a := range answer {
+	all := make([]container, 0, len(answer))
+	for _, a := range answer {
+		if a.Labels.pod() == "POD" { // It only holds the network of the others.
+			continue
+		}
 		c := container{
-			ID: a.ID, Project: a.Labels.project(), Service: a.Labels["com.docker.compose.service"],
+			ID: a.ID, Project: a.Labels.project(), Service: a.Labels["com.docker.compose.service"], Pod: a.Labels.pod(),
 			Image: a.Image, ImageID: a.ImageID, Created: a.Created, State: a.State,
 			Networks: slices.Sorted(maps.Keys(a.NetworkSettings.Networks)),
 		}
@@ -270,7 +283,9 @@ func (d *dockerAPI) containers() ([]container, error) {
 			}
 		}
 		c.webPort = webPort(inside)
-		c.Address = c.address()
+		if c.Pod == "" {
+			c.Address = c.address()
+		}
 		slices.Sort(c.Ports)
 		c.Ports = slices.Compact(c.Ports)
 		for _, m := range a.Mounts {
@@ -278,7 +293,7 @@ func (d *dockerAPI) containers() ([]container, error) {
 				c.Volumes = append(c.Volumes, m.Name)
 			}
 		}
-		all[i] = c
+		all = append(all, c)
 	}
 	slices.SortFunc(all, func(a, b container) int { return cmp.Compare(a.Name, b.Name) })
 	return all, nil
@@ -408,14 +423,14 @@ const reportContainers = `cpus=$(nproc); while read -r _; do awk -v cpus="$cpus"
 		if (used != "" && held != "") printf " %s %s %.0f", ARGV[i], used, held
 	}
 	print ""
-}' /sys/fs/cgroup/system.slice/docker-*.scope /sys/fs/cgroup/docker/*; done`
+}' /sys/fs/cgroup/system.slice/docker-*.scope /sys/fs/cgroup/docker/* /sys/fs/cgroup/kubepods*/*/* /sys/fs/cgroup/kubepods*/*/*/*; done`
 
 type meter struct {
 	at    float64            // in seconds
 	works map[string]float64 // in seconds, by container
 }
 
-var cgroupOfContainer = regexp.MustCompile(`docker[-/]([0-9a-f]{64})(?:\.scope)?$`)
+var cgroupOfContainer = regexp.MustCompile(`[-/]([0-9a-f]{64})(?:\.scope)?$`)
 
 // measure adds what the running containers use. The load is from the last report to this one.
 func (u *meter) measure(report string, all []container) error {
@@ -539,20 +554,22 @@ func (m *Machine) containerLogs(names []string) error {
 	defer client.Close()
 	docker := newDockerAPI(client.Dial)
 	if len(names) == 1 {
-		return docker.log(os.Stdout, names[0], 5000)
+		return docker.log(os.Stdout, names[0], longestLog)
 	}
-	return docker.logs(os.Stdout, names)
+	return logsOfSeveral(os.Stdout, names, docker.log)
 }
 
-// logs is log for several containers. Each line begins with the name of its container, also the one that says why no more come.
-func (d *dockerAPI) logs(to io.Writer, names []string) error {
+const longestLog = 5000
+
+// logsOfSeveral begins each line with the name of its container, also the one that says why no more come.
+func logsOfSeveral(to io.Writer, names []string, follow func(to io.Writer, name string, lines int) error) error {
 	var writing sync.Mutex
 	var all sync.WaitGroup
 	problems := make([]error, len(names))
 	for i, name := range names {
 		all.Go(func() {
 			lines, log := io.Pipe()
-			go func() { log.CloseWithError(d.log(log, name, max(100, 5000/len(names)))) }()
+			go func() { log.CloseWithError(follow(log, name, max(100, longestLog/len(names)))) }()
 			write := func(line []byte) {
 				writing.Lock()
 				defer writing.Unlock()

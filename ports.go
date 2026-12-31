@@ -68,7 +68,8 @@ func (m *Machine) forwardPorts(client *ssh.Client) error {
 			f.close()
 		}
 	}()
-	byHand, docker := m.Ports, m.Docker
+	hasNames := func(m *Machine) bool { return m.Docker || m.Kubernetes }
+	byHand, wantNames := m.Ports, hasNames(m)
 	var names *byName
 	for changed := true; ; waitASecond() {
 		asked := time.Now()
@@ -78,11 +79,11 @@ func (m *Machine) forwardPorts(client *ssh.Client) error {
 		}
 		logPause("the machine", time.Since(asked))
 		if now, err := openMachine(m.Name); err == nil {
-			byHand, docker = now.Ports, now.Docker
+			byHand, wantNames = now.Ports, hasNames(now)
 		}
 		want := listeningPorts(answer)
 		maps.Copy(want, byHand)
-		if docker && names == nil {
+		if wantNames && names == nil {
 			its, end, err := m.byName(client, !m.Docker)
 			if err != nil {
 				return err
@@ -90,11 +91,11 @@ func (m *Machine) forwardPorts(client *ssh.Client) error {
 			defer end.Close()
 			names = its
 		}
-		if _, ok := want[http]; docker && !ok {
+		if _, ok := want[http]; wantNames && !ok {
 			want[http] = 0
 		}
 		namesOf := func(port int) *byName {
-			if docker && port == http {
+			if wantNames && port == http {
 				return names
 			}
 			return nil

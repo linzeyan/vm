@@ -265,7 +265,7 @@ func TestLogsOfSeveralSayWhichCannotBeRead(t *testing.T) {
 		}
 	})
 	var out bytes.Buffer
-	if err := d.logs(&out, []string{"web", "job"}); err == nil {
+	if err := logsOfSeveral(&out, []string{"web", "job"}, d.log); err == nil {
 		t.Error("there is nothing wrong")
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
@@ -297,7 +297,7 @@ func TestJoinOutputs(t *testing.T) {
 func TestAptTellsProgramsHowFarItIs(t *testing.T) {
 	var log bytes.Buffer
 	told := noticesOf(t, func() {
-		o := &aptOutput{to: &log}
+		o := &setupOutput{to: &log, code: "docker"}
 		for _, piece := range []string{"Get:1 docker\ndlstat", "us:1:0.5:Retrieving\ndlstatus:1:0.9:Retrieving\n",
 			"dlstatus:2:73.1:Retrieving\npmstatus:docker-ce:73.2:Installing\nSetting up docker\n"} {
 			fmt.Fprint(o, piece)

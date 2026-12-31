@@ -33,6 +33,9 @@ func install() error {
 
 // logins answers vm.exe for as long as the machine is on.
 func logins() error {
+	if err := joinLAN(); err != nil {
+		fmt.Fprintln(os.Stderr, "vm:", err)
+	}
 	fd, err := syscall.Open(interop.Line, syscall.O_RDWR|syscall.O_CLOEXEC, 0)
 	for err == syscall.ENOENT { // An older vm.exe has started the machine.
 		time.Sleep(time.Second)

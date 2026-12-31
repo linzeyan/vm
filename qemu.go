@@ -42,6 +42,11 @@ func (m *Machine) launch(qemu string) error {
 		"-chardev", "socket,id=ssh,path="+sshSocket+",server=on,wait=off",
 		"-display", "none", "-monitor", "none", "-serial", "file:serial.log",
 		"-qmp", "unix:"+qmpSocket+",server=on,wait=off")
+	if m.Node != 0 {
+		cmd.Args = append(cmd.Args,
+			"-netdev", "stream,id=lan,server=on,addr.type=unix,addr.path="+lanSocket,
+			"-device", fmt.Sprintf("virtio-net-pci,id=lan-card,netdev=lan,mac=%s,host_mtu=%d", m.lanCard(), lanMTU))
+	}
 	cmd.Dir = m.path("")
 	os.Remove(m.path(readyFile))
 	if err := startDetached(cmd, windows.DETACHED_PROCESS, m.path("qemu.log")); err != nil {

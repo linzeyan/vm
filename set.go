@@ -57,17 +57,15 @@ func (m *Machine) set(args []string) error {
 // smallestDiskGB is enough for every image, the biggest one has 5 GB.
 const smallestDiskGB = 5
 
-// sizeFlags sets the sizes of m to what args say, and for a new machine also its system, user and script.
-func (m *Machine) sizeFlags(args []string, leastDiskGB int, script *string) (*flag.FlagSet, error) {
+// sizeFlags sets the sizes of m to what args say. others adds the flags that only one command has.
+func (m *Machine) sizeFlags(args []string, leastDiskGB int, others func(*flag.FlagSet)) (*flag.FlagSet, error) {
 	flags := flag.NewFlagSet("", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	flags.IntVar(&m.CPUs, "cpu", m.CPUs, "")
 	memory := flags.String("mem", strconv.Itoa(m.MemoryMB)+"M", "")
 	disk := flags.String("disk", strconv.Itoa(m.DiskGB)+"G", "")
-	if script != nil {
-		flags.StringVar(script, "init", "", "")
-		flags.StringVar(&m.System, "os", m.System, "")
-		flags.StringVar(&m.User, "user", m.User, "")
+	if others != nil {
+		others(flags)
 	}
 	if flags.Parse(args) != nil {
 		return nil, errUsage

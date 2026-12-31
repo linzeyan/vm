@@ -1,0 +1,660 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	_ "embed"
+	"encoding/base64"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+//go:embed kube.sh
+var kubeScript string
+
+const kubeServer = "127.0.0.1:6443"
+
+const (
+	roleServer = "server"
+	roleAgent  = "agent"
+	kubeAlone  = `docker: true
+disable: [traefik, metrics-server]
+write-kubeconfig-mode: "0644"`
+)
+
+func (m *Machine) kubernetes(args []string) error {
+	switch {
+	case len(args) == 1 && (args[0] == "on" || args[0] == "off"):
+		return m.switchKubernetes(args[0])
+	case asJSON && len(args) == 1 && args[0] == "watch":
+		return m.watchKubernetes()
+	case asJSON && len(args) >= 3 && args[0] == "logs":
+		return m.podLogs(args[1], args[2], args[3:])
+	}
+	return errUsage
+}
+
+// switchKubernetes is for a machine alone, whose Kubernetes has the images and containers of its Docker.
+func (m *Machine) switchKubernetes(to string) error {
+	if m.Cluster != "" {
+		return fmt.Errorf("%s belongs to the cluster %s, use: vm cluster %s start|stop|rm", m.Name, m.Cluster, m.Cluster)
+	}
+	if to == "on" && !m.Docker {
+		if err := m.switchDocker("on"); err != nil {
+			return err
+		}
+	}
+	client, err := m.start()
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	if to == "on" {
+		tell("kubernetes", "setting up Kubernetes in %s", m.Name)
+	}
+	if err := m.runKubeScript(client, roleServer, kubeAlone, to); err != nil {
+		return err
+	}
+	return m.change(func() { m.Kubernetes = to == "on" })
+}
+
+// change saves what f does to the settings.
+func (m *Machine) change(f func()) error {
+	unlock, err := m.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	f()
+	return m.save()
+}
+
+func (m *Machine) runKubeScript(client *ssh.Client, role, config, what string) error {
+	log, err := os.Create(m.path("kubernetes.log"))
+	if err != nil {
+		return err
+	}
+	defer log.Close()
+	output := &setupOutput{to: log, code: "kubernetes"}
+	if !asJSON {
+		output.to = io.MultiWriter(os.Stdout, log)
+	}
+	script := fmt.Sprintf("role=%s\nconfig=%s\n%s", role, quote(config), kubeScript)
+	code, err := m.shell(client, fmt.Sprintf("sudo bash -c %s kube %s %s 2>&1", quote(script), what, m.User), nil, output)
+	if err == nil && code != 0 {
+		err = fmt.Errorf("exit code %d", code)
+	}
+	if err != nil {
+		return problemf("kubernetes", "switching Kubernetes %s in %s failed: %w\nOutput: %s", what, m.Name, err, log.Name())
+	}
+	return nil
+}
+
+// kubeAPI is https://kubernetes.io/docs/reference/kubernetes-api of the server in a machine.
+type kubeAPI struct{ http.Client }
+
+func newKubeAPI(client *ssh.Client) (*kubeAPI, error) {
+	s, err := client.NewSession()
+	if err != nil {
+		return nil, err
+	}
+	defer s.Close()
+	config, err := s.Output("sudo cat /etc/rancher/k3s/k3s.yaml")
+	if err != nil {
+		return nil, err
+	}
+	return kubeAPIWith(config, client.Dial)
+}
+
+func kubeAPIWith(config []byte, dial func(network, address string) (net.Conn, error)) (*kubeAPI, error) {
+	read := func(name string) []byte {
+		found := regexp.MustCompile(`(?m)^\s*` + name + `-data: (\S+)`).FindSubmatch(config)
+		if found == nil {
+			return nil
+		}
+		b, _ := base64.StdEncoding.DecodeString(string(found[1]))
+		return b
+	}
+	us, err := tls.X509KeyPair(read("client-certificate"), read("client-key"))
+	if err != nil {
+		return nil, fmt.Errorf("k3s.yaml: %w", err)
+	}
+	them := x509.NewCertPool()
+	them.AppendCertsFromPEM(read("certificate-authority"))
+	return &kubeAPI{http.Client{Transport: &http.Transport{
+		DialContext:     func(context.Context, string, string) (net.Conn, error) { return dial("tcp", kubeServer) },
+		TLSClientConfig: &tls.Config{Certificates: []tls.Certificate{us}, RootCAs: them},
+	}}}, nil
+}
+
+func (k *kubeAPI) get(path string, query url.Values) (*http.Response, error) {
+	r, err := k.Get("https://" + kubeServer + path + "?" + query.Encode())
+	if err != nil || r.StatusCode == http.StatusOK {
+		return r, err
+	}
+	defer r.Body.Close()
+	var problem struct {
+		Message string `json:"message"`
+	}
+	json.UnmarshalRead(r.Body, &problem)
+	return nil, errors.New(cmp.Or(problem.Message, r.Status))
+}
+
+func (k *kubeAPI) services() ([]service, error) {
+	r, err := k.get(kubePaths["services"], nil)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Body.Close()
+	var answer struct {
+		Items []kubeService `json:"items"`
+	}
+	if err := json.UnmarshalRead(r.Body, &answer); err != nil {
+		return nil, err
+	}
+	all := make([]service, len(answer.Items))
+	for i := range answer.Items {
+		all[i] = answer.Items[i].tell()
+	}
+	return all, nil
+}
+
+// inKubernetes is what "vm --json kubernetes NAME watch" prints.
+type inKubernetes struct {
+	On        bool       `json:"on"` // whether Kubernetes answers
+	Nodes     []node     `json:"nodes"`
+	Workloads []workload `json:"workloads"`
+	Pods      []pod      `json:"pods"`
+	Services  []service  `json:"services"`
+}
+
+type node struct {
+	Name     string `json:"name"`
+	Ready    bool   `json:"ready"`
+	Server   bool   `json:"server"`
+	Version  string `json:"version"`
+	Address  string `json:"address"`
+	CPUs     int    `json:"cpus"`
+	MemoryMB int    `json:"memoryMB"`
+}
+
+type workload struct {
+	Kind      string   `json:"kind"` // deployment, statefulset or daemonset
+	Namespace string   `json:"namespace"`
+	Name      string   `json:"name"`
+	Ready     int      `json:"ready"`
+	Wanted    int      `json:"wanted"`
+	Images    []string `json:"images"`
+	Created   int64    `json:"created"` // Unix time
+}
+
+type pod struct {
+	Namespace  string   `json:"namespace"`
+	Name       string   `json:"name"`
+	State      string   `json:"state"` // as kubectl calls it: Running, Pending, CrashLoopBackOff and many others
+	Ready      int      `json:"ready"` // how many of its containers are
+	Containers []string `json:"containers"`
+	Restarts   int      `json:"restarts"`
+	Node       string   `json:"node"`
+	Created    int64    `json:"created"`
+}
+
+type service struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	Ports     []int  `json:"ports"`   // only TCP
+	Address   string `json:"address"` // in a browser on Windows, for example web.default.k8s.localhost, "" if it seems to have no web page
+
+	ip string
+}
+
+func (s *service) webPort() int { return webPort(s.Ports) }
+
+const kubeNames = ".k8s" + nameSuffix
+
+type (
+	kubeMeta struct {
+		UID               string            `json:"uid"`
+		Name              string            `json:"name"`
+		Namespace         string            `json:"namespace"`
+		CreationTimestamp time.Time         `json:"creationTimestamp"`
+		DeletionTimestamp time.Time         `json:"deletionTimestamp"`
+		Labels            map[string]string `json:"labels"`
+	}
+	kubeContainer struct {
+		Name  string `json:"name"`
+		Image string `json:"image"`
+	}
+	kubeContainerStatus struct {
+		Ready        bool `json:"ready"`
+		RestartCount int  `json:"restartCount"`
+		State        struct {
+			Waiting *struct {
+				Reason string `json:"reason"`
+			} `json:"waiting"`
+			Terminated *struct {
+				Reason   string `json:"reason"`
+				ExitCode int    `json:"exitCode"`
+			} `json:"terminated"`
+		} `json:"state"`
+	}
+	kubePod struct {
+		Metadata kubeMeta `json:"metadata"`
+		Spec     struct {
+			NodeName   string          `json:"nodeName"`
+			Containers []kubeContainer `json:"containers"`
+		} `json:"spec"`
+		Status struct {
+			Phase                 string                `json:"phase"`
+			Reason                string                `json:"reason"`
+			InitContainerStatuses []kubeContainerStatus `json:"initContainerStatuses"`
+			ContainerStatuses     []kubeContainerStatus `json:"containerStatuses"`
+		} `json:"status"`
+	}
+	kubeService struct {
+		Metadata kubeMeta `json:"metadata"`
+		Spec     struct {
+			Type      string `json:"type"`
+			ClusterIP string `json:"clusterIP"`
+			Ports     []struct {
+				Port     int    `json:"port"`
+				Protocol string `json:"protocol"`
+			} `json:"ports"`
+		} `json:"spec"`
+	}
+	kubeNode struct {
+		Metadata kubeMeta `json:"metadata"`
+		Status   struct {
+			Capacity   map[string]string `json:"capacity"`
+			Conditions []struct {
+				Type   string `json:"type"`
+				Status string `json:"status"`
+			} `json:"conditions"`
+			Addresses []struct {
+				Type    string `json:"type"`
+				Address string `json:"address"`
+			} `json:"addresses"`
+			NodeInfo struct {
+				KubeletVersion string `json:"kubeletVersion"`
+			} `json:"nodeInfo"`
+		} `json:"status"`
+	}
+	kubeWorkload struct {
+		Metadata kubeMeta `json:"metadata"`
+		Spec     struct {
+			Replicas int `json:"replicas"`
+			Template struct {
+				Spec struct {
+					Containers []kubeContainer `json:"containers"`
+				} `json:"spec"`
+			} `json:"template"`
+		} `json:"spec"`
+		Status struct {
+			ReadyReplicas          int `json:"readyReplicas"`
+			NumberReady            int `json:"numberReady"`
+			DesiredNumberScheduled int `json:"desiredNumberScheduled"`
+		} `json:"status"`
+	}
+)
+
+func (p *kubePod) state() string {
+	reason := cmp.Or(p.Status.Reason, p.Status.Phase)
+	if !p.Metadata.DeletionTimestamp.IsZero() {
+		return "Terminating"
+	}
+	for _, s := range p.Status.InitContainerStatuses {
+		switch {
+		case s.State.Terminated != nil && s.State.Terminated.ExitCode == 0:
+			continue
+		case s.State.Terminated != nil:
+			return cmp.Or(s.State.Terminated.Reason, "Error")
+		case s.State.Waiting != nil && s.State.Waiting.Reason != "PodInitializing":
+			return s.State.Waiting.Reason
+		}
+		return "Initializing"
+	}
+	for _, s := range slices.Backward(p.Status.ContainerStatuses) {
+		switch {
+		case s.State.Waiting != nil && s.State.Waiting.Reason != "":
+			reason = s.State.Waiting.Reason
+		case s.State.Terminated != nil:
+			reason = cmp.Or(s.State.Terminated.Reason, "Error")
+		}
+	}
+	return reason
+}
+
+func (p *kubePod) tell() pod {
+	its := pod{
+		Namespace: p.Metadata.Namespace, Name: p.Metadata.Name, State: p.state(), Node: p.Spec.NodeName,
+		Created: p.Metadata.CreationTimestamp.Unix(), Containers: make([]string, len(p.Spec.Containers)),
+	}
+	for i, c := range p.Spec.Containers {
+		its.Containers[i] = c.Name
+	}
+	for _, s := range p.Status.ContainerStatuses {
+		its.Restarts += s.RestartCount
+		if s.Ready {
+			its.Ready++
+		}
+	}
+	return its
+}
+
+func (s *kubeService) tell() service {
+	its := service{Namespace: s.Metadata.Namespace, Name: s.Metadata.Name, Type: s.Spec.Type}
+	for _, p := range s.Spec.Ports {
+		if p.Protocol == "TCP" {
+			its.Ports = append(its.Ports, p.Port)
+		}
+	}
+	if s.Spec.ClusterIP != "None" {
+		its.ip = s.Spec.ClusterIP
+	}
+	if its.ip != "" && its.webPort() != 0 {
+		its.Address = its.Name + "." + its.Namespace + kubeNames
+	}
+	return its
+}
+
+func (n *kubeNode) tell() node {
+	its := node{Name: n.Metadata.Name, Version: n.Status.NodeInfo.KubeletVersion}
+	_, its.Server = n.Metadata.Labels["node-role.kubernetes.io/control-plane"]
+	its.CPUs, _ = strconv.Atoi(n.Status.Capacity["cpu"])
+	kilobytes, _ := strconv.Atoi(strings.TrimSuffix(n.Status.Capacity["memory"], "Ki"))
+	its.MemoryMB = kilobytes >> 10
+	for _, c := range n.Status.Conditions {
+		if c.Type == "Ready" {
+			its.Ready = c.Status == "True"
+		}
+	}
+	for _, a := range n.Status.Addresses {
+		if a.Type == "InternalIP" && its.Address == "" {
+			its.Address = a.Address
+		}
+	}
+	return its
+}
+
+func (w *kubeWorkload) tell(kind string) workload {
+	its := workload{
+		Kind: kind, Namespace: w.Metadata.Namespace, Name: w.Metadata.Name, Created: w.Metadata.CreationTimestamp.Unix(),
+		Ready: max(w.Status.ReadyReplicas, w.Status.NumberReady), Wanted: max(w.Spec.Replicas, w.Status.DesiredNumberScheduled),
+	}
+	for _, c := range w.Spec.Template.Spec.Containers {
+		its.Images = append(its.Images, c.Image)
+	}
+	return its
+}
+
+// shelf has the objects of one kind that Kubernetes told us about, by their UID.
+type shelf[T any] map[string]T
+
+// put does what an event says.
+func (s shelf[T]) put(event string, object jsontext.Value, tell func(jsontext.Value) (T, string, error)) error {
+	its, uid, err := tell(object)
+	if err != nil {
+		return err
+	}
+	if event == "DELETED" {
+		delete(s, uid)
+	} else {
+		s[uid] = its
+	}
+	return nil
+}
+
+func (s shelf[T]) sorted(compare func(a, b T) int) []T {
+	all := make([]T, 0, len(s))
+	for _, its := range s {
+		all = append(all, its)
+	}
+	slices.SortFunc(all, compare)
+	return all
+}
+
+// kubeSeen changes only in the functions that follow sends.
+type kubeSeen struct {
+	follows   map[string]bool // the paths that Kubernetes answers for
+	nodes     shelf[node]
+	workloads map[string]shelf[workload]
+	pods      shelf[pod]
+	services  shelf[service]
+}
+
+var kubePaths = map[string]string{
+	"nodes": "/api/v1/nodes", "pods": "/api/v1/pods", "services": "/api/v1/services",
+	"deployment": "/apis/apps/v1/deployments", "statefulset": "/apis/apps/v1/statefulsets", "daemonset": "/apis/apps/v1/daemonsets",
+}
+
+func newKubeSeen() *kubeSeen {
+	return &kubeSeen{follows: map[string]bool{}, workloads: map[string]shelf[workload]{}}
+}
+
+func (s *kubeSeen) forget(kind string) {
+	delete(s.follows, kind)
+	switch kind {
+	case "nodes":
+		s.nodes = shelf[node]{}
+	case "pods":
+		s.pods = shelf[pod]{}
+	case "services":
+		s.services = shelf[service]{}
+	default:
+		s.workloads[kind] = shelf[workload]{}
+	}
+}
+
+func (s *kubeSeen) hear(kind, event string, object jsontext.Value) error {
+	switch kind {
+	case "nodes":
+		return s.nodes.put(event, object, func(v jsontext.Value) (node, string, error) {
+			var n kubeNode
+			err := json.Unmarshal(v, &n)
+			return n.tell(), n.Metadata.UID, err
+		})
+	case "pods":
+		return s.pods.put(event, object, func(v jsontext.Value) (pod, string, error) {
+			var p kubePod
+			err := json.Unmarshal(v, &p)
+			return p.tell(), p.Metadata.UID, err
+		})
+	case "services":
+		return s.services.put(event, object, func(v jsontext.Value) (service, string, error) {
+			var its kubeService
+			err := json.Unmarshal(v, &its)
+			return its.tell(), its.Metadata.UID, err
+		})
+	}
+	return s.workloads[kind].put(event, object, func(v jsontext.Value) (workload, string, error) {
+		var w kubeWorkload
+		err := json.Unmarshal(v, &w)
+		return w.tell(kind), w.Metadata.UID, err
+	})
+}
+
+func (s *kubeSeen) now() inKubernetes {
+	if len(s.follows) < len(kubePaths) {
+		return inKubernetes{}
+	}
+	work := shelf[workload]{}
+	for _, all := range s.workloads {
+		for uid, its := range all {
+			work[uid] = its
+		}
+	}
+	return inKubernetes{
+		On:    true,
+		Nodes: s.nodes.sorted(func(a, b node) int { return cmp.Compare(a.Name, b.Name) }),
+		Workloads: work.sorted(func(a, b workload) int {
+			return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Kind, b.Kind))
+		}),
+		Pods: s.pods.sorted(func(a, b pod) int {
+			return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
+		}),
+		Services: s.services.sorted(func(a, b service) int {
+			return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
+		}),
+	}
+}
+
+// follow tells all that there is of a kind, and then what changes. When Kubernetes is gone it waits for it.
+func (k *kubeAPI) follow(kind string, news chan<- func(*kubeSeen)) {
+	for ; ; time.Sleep(time.Second) {
+		r, err := k.get(kubePaths[kind], url.Values{"watch": {"1"}})
+		if err == nil {
+			news <- func(s *kubeSeen) { s.forget(kind); s.follows[kind] = true }
+			for events := jsontext.NewDecoder(r.Body); ; {
+				var event struct {
+					Type   string         `json:"type"`
+					Object jsontext.Value `json:"object"`
+				}
+				if json.UnmarshalDecode(events, &event) != nil || event.Type == "ERROR" {
+					break
+				}
+				news <- func(s *kubeSeen) {
+					if err := s.hear(kind, event.Type, event.Object); err != nil {
+						logEnd(kind, err)
+					}
+				}
+			}
+			r.Body.Close()
+		}
+		news <- func(s *kubeSeen) { s.forget(kind) }
+	}
+}
+
+// watchKubernetes prints what Kubernetes has on one line, each time something is different.
+func (m *Machine) watchKubernetes() error {
+	endWithInput()
+	client, err := m.loginIfOn()
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	gone := make(chan error, 1)
+	go func() { gone <- client.Wait() }()
+	print := func(now inKubernetes) ([]byte, error) {
+		line, err := json.Marshal(now)
+		if err == nil {
+			_, err = fmt.Printf("%s\n", line)
+		}
+		return line, err
+	}
+	api, err := newKubeAPI(client)
+	if err != nil {
+		if _, err := print(inKubernetes{}); err != nil {
+			return err
+		}
+	}
+	for ; err != nil; api, err = newKubeAPI(client) {
+		select {
+		case err := <-gone:
+			return problemf("lost", "lost the connection to %s: %w", m.Name, err)
+		case <-time.After(2 * time.Second):
+		}
+	}
+	news := make(chan func(*kubeSeen), 1000)
+	for kind := range kubePaths {
+		go api.follow(kind, news)
+	}
+	seen := newKubeSeen()
+	var last []byte
+	for {
+		select {
+		case change := <-news:
+			change(seen)
+		case err := <-gone:
+			return problemf("lost", "lost the connection to %s: %w", m.Name, err)
+		}
+		for quiet := time.After(200 * time.Millisecond); quiet != nil; {
+			select {
+			case change := <-news:
+				change(seen)
+			case <-quiet:
+				quiet = nil
+			}
+		}
+		line, err := json.Marshal(seen.now())
+		if err != nil {
+			return err
+		}
+		if bytes.Equal(line, last) {
+			continue
+		}
+		if last, err = print(seen.now()); err != nil {
+			return err
+		}
+	}
+}
+
+// podLogs prints the end of what the containers of a pod wrote, and goes on until our input ends.
+func (m *Machine) podLogs(namespace, name string, containers []string) error {
+	endWithInput()
+	client, err := m.loginIfOn()
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	api, err := newKubeAPI(client)
+	if err != nil {
+		return err
+	}
+	log := func(to io.Writer, container string, lines int) error {
+		return api.log(to, namespace, name, container, lines)
+	}
+	if len(containers) == 1 {
+		return log(os.Stdout, containers[0], longestLog)
+	}
+	return logsOfSeveral(os.Stdout, containers, log)
+}
+
+// log goes on when the container is started again.
+func (k *kubeAPI) log(to io.Writer, namespace, name, container string, lines int) error {
+	query := url.Values{"follow": {"true"}, "container": {container}, "tailLines": {strconv.Itoa(lines)}}
+	path := "/api/v1/namespaces/" + url.PathEscape(namespace) + "/pods/" + url.PathEscape(name)
+	for ; ; time.Sleep(time.Second) {
+		began := time.Now()
+		r, err := k.get(path+"/log", query)
+		if err == nil {
+			_, err = io.Copy(to, r.Body)
+			r.Body.Close()
+			if err != nil {
+				return err
+			}
+			query.Del("tailLines")
+			query.Set("sinceTime", began.UTC().Format(time.RFC3339))
+		}
+		r, gone := k.get(path, nil)
+		if gone != nil {
+			return gone
+		}
+		var its kubePod
+		gone = json.UnmarshalRead(r.Body, &its)
+		r.Body.Close()
+		if gone != nil {
+			return gone
+		}
+		if its.Status.Phase == "Succeeded" || its.Status.Phase == "Failed" {
+			return err
+		}
+	}
+}
