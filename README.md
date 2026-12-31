@@ -28,6 +28,8 @@ vm stop dev              正常關機；--force 直接斷電
 vm set dev --cpu 4 --mem 4G --disk 40G     調整規格，可以只寫其中一項
 vm port dev              看 VM 有哪些 port 在 Windows 的 localhost 用得到
 vm docker dev on         在 dev 裡安裝並啟用 Docker，見下面的「Docker」；off 停用
+vm kubernetes dev on     在 dev 裡安裝並啟用 Kubernetes，見下面的「Kubernetes」；off 停用
+vm cluster kube new      用三台新的 VM 建立 Kubernetes 叢集；start、stop、rm 一次處理整個叢集
 vm rm dev                刪除 VM 和裡面所有的檔案；--yes 不詢問
 vm qemu                  看現在用哪一份 QEMU，也可以下載或換一份
 vm update                更新 vm.exe；vm update off 關掉自動更新，on 再打開
@@ -48,9 +50,9 @@ vm version
 
 - **總覽**：CPU、記憶體、硬碟的用量，開啟終端機、檔案、VS Code 的按鈕，還有 Windows 連得到的連接埠。
 - **記錄**：初始化腳本、開機、背景程式和 QEMU 的輸出。
-- **設定**：調整規格、執行初始化腳本、啟用 Docker、刪除。
+- **設定**：調整規格、執行初始化腳本、啟用 Docker 和 Kubernetes、刪除。
 
-有 VM 時，左邊還有「[Docker](#docker)」：容器、映像檔、Volume、網路。
+左邊還有「[Docker](#docker)」（容器、映像檔、Volume、網路、建置）和「[Kubernetes](#kubernetes)」。
 
 視窗開著時，用 `vm` 指令做的改變也會馬上出現在裡面。關掉視窗，VM 和正在做的事都會繼續。
 
@@ -74,6 +76,39 @@ vm version
 - **建置**：`docker build` 和 `docker compose build` 的結果、花多久和過程。
 
 `vm docker dev off` 會停掉所有容器，開機也不再啟動；容器和資料都留著，再 `on` 就回來。Windows 這邊沒有 `docker` 指令，用 `vm run dev docker ps` 或 VM 的終端機。
+
+## Kubernetes
+
+用的是 [k3s](https://k3s.io/)。有兩種做法，都在視窗左邊的「Kubernetes」，也都有指令。
+
+**一台 VM**：按「啟用 Kubernetes」，或執行 `vm kubernetes dev on`。它和這台的 Docker 共用映像檔，所以 `docker build` 做好的映像檔可以直接用，不用推到別的地方；YAML 裡的標籤不要用 `latest`，或寫上 `imagePullPolicy: IfNotPresent`，不然 Kubernetes 會先去網路上找。還沒有 Docker 的話會一起裝。Kubernetes 的容器在「容器」頁自成一組，只能看。
+
+**叢集**：好幾台 VM 組成一個 Kubernetes。按「建立叢集…」，或執行：
+
+```
+vm cluster kube new                                  新增三台 VM：kube-1、kube-2、kube-3，每台 1 vCPU、3 GB
+vm cluster kube new --nodes 5 --cpu 2 --mem 4G       台數和規格自己決定，也可以加 --os、--disk
+vm cluster kube new dev                              用已經有的 dev，不夠三台的部分再新增
+vm cluster kube stop                                 整個叢集關機；start 開機
+vm cluster kube rm                                   刪除叢集，見下面
+```
+
+- 規格最高的那台負責管理，也會執行 Pod。它是整個叢集的中心，關機時其他台的 Pod 繼續執行，但不能做任何改變。
+- 建立到一半失敗的話，再執行一次同樣的 `new`，會從停下來的地方接著做。
+- `rm` 會刪掉為叢集新增的 VM。原本就有的 VM 會留著，只移除裡面的 Kubernetes 和它的資料。
+- 叢集裡的 Kubernetes 不用 Docker，用自己的映像檔。要用自己做的映像檔，先推到映像檔的倉庫。
+- VM 之間有自己的網路 `198.19.0.x`，Windows 和別台電腦都連不到。
+
+`kubectl` 在負責管理的那台 VM 裡直接能用，例如 `vm run dev kubectl get pods`。有網頁的服務可以用名稱打開：`default` 命名空間的服務 `web` 是 `http://web.default.k8s.localhost`，和 [Docker 的名稱](#docker)一樣用 Windows 的連接埠 80。沒有裝 Traefik（Ingress 和 Gateway）和 metrics-server，需要的話自己加。
+
+視窗可以做的事：
+
+- **工作負載**：準備好幾個 Pod、要幾個；增加、減少、重新啟動、刪除。點一個就看它的 Pod。
+- **Pod**：記錄，或是它為什麼跑不起來；打開裡面的終端機、刪除。
+- **服務、節點**：打開服務的網頁；每個節點的狀態、位址和規格。
+- **套用 YAML**：選一個檔案，等於 `kubectl apply`。
+
+`vm kubernetes dev off` 會停掉所有 Pod，開機也不再啟動；建立過的東西都留著，再 `on` 就回來。
 
 ## 系統
 
@@ -190,7 +225,7 @@ wslpath -w .                                轉換路徑，-u 是反方向
 
 指令最前面加 `--json`，例如 `vm --json ls`。`ls` 和 `port` 在 stdout 輸出 JSON；stderr 每一行是一個 JSON 物件，回報進度和錯誤。[VDITerm](https://github.com/linzeyan/VDITerm) 的虛擬機功能就是這樣用的。
 
-`vm --json ls` 是陣列，每台一個物件：`name`、`system`（`--os` 的值）、`state`（`stopped`、`running`、`waiting for disk space`）、`cpus`、`memoryMB`、`usedGB`、`diskGB`、`drive`（沒掛上就是空字串）、`ready`（開著，而且已經登入得進去）、`resized`（CPU 或記憶體改了，下次開機才生效）、`init`（初始化腳本：`running`、`unfinished`、`done`，沒有腳本就是空字串）、`docker`（Docker 有沒有啟用）。
+`vm --json ls` 是陣列，每台一個物件：`name`、`system`（`--os` 的值）、`state`（`stopped`、`running`、`waiting for disk space`）、`cpus`、`memoryMB`、`usedGB`、`diskGB`、`drive`（沒掛上就是空字串）、`ready`（開著，而且已經登入得進去）、`resized`（CPU 或記憶體改了，下次開機才生效）、`init`（初始化腳本：`running`、`unfinished`、`done`，沒有腳本就是空字串）、`docker`（Docker 有沒有啟用）、`kubernetes`（Kubernetes 的管理端在不在這台，單獨一台或叢集都算）、`cluster`（屬於哪個叢集，沒有就是空字串）、`madeForCluster`（是不是為叢集新增的，刪除叢集時會一起刪）。
 
 另外還有：`user`、`script`（初始化腳本在 Windows 的路徑，沒有就是空字串）、`folder`（放這台所有檔案的資料夾）。
 
@@ -201,25 +236,35 @@ wslpath -w .                                轉換路徑，-u 是反方向
 `vm --json docker NAME watch` 一直執行，直到它的 stdin 關閉：先印一行，之後 Docker 有任何改變就再印一行，容器在執行時每 2 秒更新用量。每一行是一個物件：
 
 - `on`：Docker 有沒有回應。沒有時，下面的都是空的。
-- `containers`：`id`、`name`、`project`、`service`（Compose 的，沒有就是空字串）、`image`、`imageID`、`created`（1970 年起的秒數）、`state`（Docker 的用詞）、`exitCode`、`load`（佔 VM 所有 CPU 的百分之幾）、`heldMB`、`ports`（VM 這邊的號碼，Windows 的見 `ls`）、`volumes`、`networks`、`address`（在瀏覽器裡的名稱，例如 `web.localhost`；看起來沒有網頁就是空字串）。
+- `containers`：`id`、`name`、`project`、`service`（Compose 的，沒有就是空字串）、`pod`（Kubernetes 的，`命名空間/Pod/容器`，沒有就是空字串）、`image`、`imageID`、`created`（1970 年起的秒數）、`state`（Docker 的用詞）、`exitCode`、`load`（佔 VM 所有 CPU 的百分之幾）、`heldMB`、`ports`（VM 這邊的號碼，Windows 的見 `ls`）、`volumes`、`networks`、`address`（在瀏覽器裡的名稱，例如 `web.localhost`；看起來沒有網頁就是空字串）。
 - `images`：`id`、`names`、`mb`、`created`。`volumes`：`name`、`project`。`networks`：`name`、`driver`、`subnet`、`project`。
 
 `vm --json docker NAME logs CONTAINER…` 印出最後 5000 行記錄和之後的每一行，直到 stdin 關閉。好幾個容器時平分這 5000 行（每個至少 100 行），每行前面是「名稱 | 」；有一個讀不到時，它的那一行寫的是原因。`vm --json docker NAME files CONTAINER PATH` 印出執行中的容器裡一個路徑的內容，容器裡沒有 shell 也可以。`folder` 是 `true` 時看 `entries`（`name`、`kind`（`folder`、`file`、`other`，連結看它指到的）、`to`（連結指到哪）、`bytes`、`changed`），不然看 `bytes` 和 `text`（最前面 1 MB，不是文字就是 `null`）。`vm --json docker NAME pull IMAGE` 下載映像檔。其他的事用 `vm run NAME docker …` 做。
+
+`vm --json kubernetes NAME watch` 也是這樣：`NAME` 是管理端在的那台，有任何改變就印一行。每一行是一個物件：
+
+- `on`：Kubernetes 有沒有回應。沒有時，下面的都是空的。
+- `nodes`：`name`、`ready`、`server`（管理端）、`version`、`address`、`cpus`、`memoryMB`。
+- `workloads`：`kind`（`deployment`、`statefulset`、`daemonset`）、`namespace`、`name`、`ready`、`wanted`、`images`、`created`。
+- `pods`：`namespace`、`name`、`state`（和 `kubectl get pods` 的用詞一樣）、`ready`（幾個容器準備好了）、`containers`、`restarts`、`node`、`created`。
+- `services`：`namespace`、`name`、`type`、`ports`（只有 TCP）、`address`（在瀏覽器裡的名稱；看起來沒有網頁就是空字串）。
+
+`vm --json kubernetes NAME logs NAMESPACE POD CONTAINER…` 和 Docker 的 `logs` 一樣。其他的事用 `vm run NAME kubectl …` 做。
 
 `vm --json version` 是 `{"version":"0.1.0","updates":true}`，`updates` 是自動更新有沒有開著。
 
 `vm --json qemu` 是 `{"path":"…"}`，沒有 QEMU 就是空字串，不會下載。`vm --json qemu download` 和 `vm --json qemu PATH` 做完後印出同樣的物件。
 
-stderr 每行一個物件：`event`、`text`（英文說明）。`downloading` 另有 `code`（`qemu`、`vm`、`docker` 或系統的名稱），`pulling` 的 `code` 是映像檔的名稱。有 `percent` 的那幾行沒有 `text`。`error` 另有 `code`。
+stderr 每行一個物件：`event`、`text`（英文說明）。`downloading` 另有 `code`（`qemu`、`vm`、`docker`、`kubernetes` 或系統的名稱），`pulling` 的 `code` 是映像檔的名稱。有 `percent` 的那幾行沒有 `text`。`error` 另有 `code`。
 
 | `event` | 意思 |
 |---|---|
-| `downloading`、`starting`、`hangs`、`init`、`docker`、`pulling`、`compacting`、`waiting` | 正在做什麼。`docker` 是正在安裝，也有 `percent`。`waiting` 是在等別的 vm 指令 |
+| `downloading`、`starting`、`hangs`、`init`、`docker`、`creating`、`kubernetes`、`pulling`、`compacting`、`waiting` | 正在做什麼。`docker` 是正在安裝，也有 `percent`。`creating` 是正在為叢集新增一台，`kubernetes` 是正在設定一台。`waiting` 是在等別的 vm 指令 |
 | `ready`、`done`、`resized`、`off`、`unfinished` | 做完了，或補充說明。`unfinished` 是初始化腳本還沒做完 |
 | `warning` | 有一部分不能用，但會繼續 |
 | `error` | 失敗，是最後一行 |
 
-`code` 有 `memory`、`disk full`、`missing`、`exists`、`busy`、`still on`（等了 90 秒還沒關機，沒有硬體加速時等 5 分鐘）、`no qemu`（要先下載或設定路徑，什麼都還沒做）、`qemu`（下載、核對或路徑不對）、`download`（系統下載失敗）、`user`（Linux 自己已經有這個使用者或群組）、`init`、`docker`（安裝或停用失敗，看 `docker.log`）、`interrupted`、`lost`（連線中斷）、`off`、`usage`。其他錯誤沒有 `code`，直接顯示 `text`。
+`code` 有 `memory`、`disk full`、`missing`、`exists`、`busy`、`still on`（等了 90 秒還沒關機，沒有硬體加速時等 5 分鐘）、`no qemu`（要先下載或設定路徑，什麼都還沒做）、`qemu`（下載、核對或路徑不對）、`download`（系統下載失敗）、`user`（Linux 自己已經有這個使用者或群組）、`init`、`docker`（安裝或停用失敗，看 `docker.log`）、`kubernetes`（同樣，看 `kubernetes.log`）、`cluster`（管理端在這台，只能刪除整個叢集）、`interrupted`、`lost`（連線中斷）、`off`、`usage`。其他錯誤沒有 `code`，直接顯示 `text`。
 
 ## 檔案位置
 
@@ -228,7 +273,7 @@ stderr 每行一個物件：`event`、`text`（英文說明）。`downloading` �
 | 資料夾 | 內容 |
 |---|---|
 | `.config\vm\` | `settings.json`：QEMU 的位置、要不要自動更新。`window.json`：關掉視窗後要不要留在系統匣 |
-| `.local\share\vm\` | `machines\<名稱>\` 是一台 VM：硬碟 `disk.qcow2`、設定 `vm.json`、SSH 金鑰、開機紀錄 `serial.log`、`qemu.log`、`init.log`、`docker.log`、`helper.log`。`qemu-<編號>\` 是解開的 QEMU，所有 VM 共用；換版本後，舊的等到沒有 VM 在用才刪掉 |
+| `.local\share\vm\` | `machines\<名稱>\` 是一台 VM：硬碟 `disk.qcow2`、設定 `vm.json`、SSH 金鑰、開機紀錄 `serial.log`、`qemu.log`、`init.log`、`docker.log`、`kubernetes.log`、`helper.log`。`qemu-<編號>\` 是解開的 QEMU，所有 VM 共用；換版本後，舊的等到沒有 VM 在用才刪掉 |
 | `.cache\vm\` | 下載的系統，新增 VM 時共用。隨時可以刪，下次需要時再下載 |
 
 - 要放到別的地方（例如 D 槽），先設環境變數 `XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_CACHE_HOME`，值是上一層的完整路徑，`vm` 會在裡面建一個 `vm` 資料夾。其他用 XDG 的程式也會跟著換位置。這個 `vm` 資料夾只有你的帳號（和系統管理員）能用；但 exFAT、FAT32 的磁碟和有些網路資料夾不能設權限，同一台電腦的其他帳號就能看到 SSH 金鑰、換掉 QEMU，這時 `vm` 每次會提醒一行，照常執行。
