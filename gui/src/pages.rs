@@ -13,7 +13,7 @@ use crate::look::{
 };
 
 const LEAST_MEMORY: u32 = 512;
-const LEAST_DISK: u32 = 5;
+pub const LEAST_DISK: u32 = 5;
 const LARGEST_DISK: u32 = 1000;
 
 /// How many MB of QEMU have to be downloaded.
@@ -41,14 +41,16 @@ pub struct Log {
 enum Kept {
     Init,
     Docker,
+    Kubernetes,
     Boot,
     Helper,
     Qemu,
 }
 
-const KEPT: [(Kept, &str); 5] = [
+const KEPT: [(Kept, &str); 6] = [
     (Kept::Init, "初始化腳本"),
     (Kept::Docker, "Docker 安裝"),
+    (Kept::Kubernetes, "Kubernetes 安裝"),
     (Kept::Boot, "開機"),
     (Kept::Helper, "背景程式"),
     (Kept::Qemu, "QEMU"),
@@ -59,6 +61,7 @@ impl Kept {
         match self {
             Self::Init => "init.log",
             Self::Docker => "docker.log",
+            Self::Kubernetes => "kubernetes.log",
             Self::Boot => "serial.log",
             Self::Helper => "helper.log",
             Self::Qemu => "qemu.log",
@@ -129,14 +132,15 @@ pub fn problem(ui: &mut Ui, text: &str) {
 }
 
 /// `none` is what to say instead of no lines.
-pub fn log_text<'a>(ui: &mut Ui, id: impl std::hash::Hash, none: &str, count: usize, line: impl Fn(usize) -> &'a str) {
+/// What programs wrote is on it.
+pub fn paper(ui: &Ui) -> egui::Frame {
     let colors = look(ui);
-    let frame = egui::Frame::new()
-        .fill(colors.card)
-        .stroke(egui::Stroke::new(1.0_f32, colors.line))
-        .corner_radius(10)
-        .inner_margin(12);
-    frame.show(ui, |ui| {
+    let edge = egui::Stroke::new(1.0_f32, colors.line);
+    egui::Frame::new().fill(colors.card).stroke(edge).corner_radius(10).inner_margin(12)
+}
+
+pub fn log_text<'a>(ui: &mut Ui, id: impl std::hash::Hash, none: &str, count: usize, line: impl Fn(usize) -> &'a str) {
+    paper(ui).show(ui, |ui| {
         ui.set_min_size(ui.available_size());
         if count == 0 {
             dim(ui, none);
@@ -203,7 +207,7 @@ impl App {
                         if job.all.len() == 1 { "可以關掉這個視窗，它會自己做完。" } else { "" };
                     dim(ui, format!("下載、建立、開機{script}。{close}"));
                 }
-                if job.all == [Work::Docker(true)] {
+                if matches!(&job.all[..], [one] if one.goes_on_alone() && !matches!(one, Work::New(_))) {
                     dim(ui, "可以關掉這個視窗，它會自己做完。");
                 }
             });
@@ -211,7 +215,13 @@ impl App {
         }
         let Some(failure) = self.failures.get(name) else { return };
         let (mut again, mut change, mut close, mut read) = (false, None, false, false);
-        let failure_is_of_docker = failure.code == "docker";
+        let kept = match failure.code.as_str() {
+            "init" => Some(Kept::Init),
+            "docker" => Some(Kept::Docker),
+            "kubernetes" => Some(Kept::Kubernetes),
+            _ => None,
+        };
+        let of = failure.of.clone();
         card(ui, |ui| {
             let color = if failure.again.is_empty() { colors.warn } else { colors.bad };
             ui.add(Label::new(RichText::new(&failure.text).color(color)).wrap());
@@ -224,7 +234,7 @@ impl App {
                 {
                     change = Some(container.clone());
                 }
-                if failure.code == "init" || failure.code == "docker" {
+                if kept.is_some() {
                     read = button(ui, Kind::Plain, "看記錄").clicked();
                 }
                 close = button(ui, Kind::Quiet, "知道了").clicked();
@@ -243,8 +253,8 @@ impl App {
             self.failures.remove(name);
         }
         if read {
-            self.log.kind = Some(if failure_is_of_docker { Kept::Docker } else { Kept::Init });
-            self.page = Page::Machine(name.into(), Tab::Logs);
+            self.log.kind = kept;
+            self.page = Page::Machine(of.unwrap_or(name.into()), Tab::Logs);
         }
     }
 
@@ -489,6 +499,9 @@ impl App {
         title(ui, "Docker");
         card(ui, |ui| self.docker_switch(ui, machine, busy));
 
+        title(ui, "Kubernetes");
+        card(ui, |ui| self.kube_switch(ui, machine, busy));
+
         title(ui, "刪除");
         card(ui, |ui| {
             row(ui, "刪除這台虛擬機", "裡面所有的檔案都會一起刪掉。", |ui| {
@@ -684,7 +697,7 @@ fn spent(time: Duration) -> String {
 }
 
 /// The CPUs, the memory and the disk of a machine. The disk can only grow.
-fn sizes(ui: &mut Ui, size: &mut Size, least_disk: u32, all_cpus: u32, all_memory: u32) {
+pub fn sizes(ui: &mut Ui, size: &mut Size, least_disk: u32, all_cpus: u32, all_memory: u32) {
     let memory = gigabytes(size.memory);
     let most_memory = (all_memory / 512 * 512).max(LEAST_MEMORY).max(size.memory);
     let about = format!("這台電腦有 {all_cpus} 核。");
@@ -704,7 +717,7 @@ fn sizes(ui: &mut Ui, size: &mut Size, least_disk: u32, all_cpus: u32, all_memor
     });
 }
 
-fn slide(ui: &mut Ui, name: &str, value: String, slider: Slider) {
+pub fn slide(ui: &mut Ui, name: &str, value: String, slider: Slider) {
     ui.allocate_ui_with_layout(vec2(72.0, look::HEIGHT), Layout::right_to_left(Align::Center), |ui| {
         ui.set_width(72.0);
         ui.label(value);

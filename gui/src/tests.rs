@@ -15,10 +15,12 @@ use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use crate::app::{App, Failure, Page, Pick, Question, Shelf, Tab, View};
 use crate::docker::{Sort, ToRun, read_mount, read_time, read_variable};
 use crate::host::{Host, Power, Room, SYSTEMS, Tail, Work, plain, read_machines};
+use crate::kube::Part;
 use crate::look;
 use crate::pages::{name_problem, read_port, user_problem};
 
-/// `machines` is what `watch` prints when it changes, `containers` is the same for Docker, and `log` is of any container.
+/// `machines` is what `watch` prints when it changes, `containers` and `kube` are the same for Docker and Kubernetes, and
+/// `log` is of any container.
 /// `do` runs for everything that is not a question.
 const PROGRAM: &str = r#"#!/bin/sh
 cd "$(dirname "$0")" || exit
@@ -40,6 +42,12 @@ case "$1 $3" in
 	follow machines ;;
 "docker watch") follow containers ;;
 "docker logs") follow log ;;
+"kubernetes watch") follow kube ;;
+"kubernetes logs")
+	printf '%s\n' "$*" >>asked
+	follow log ;;
+"run kubectl")
+	[ "$4" = describe ] && { cat about; exit; } ;;
 "docker files")
 	printf '%s\n' "$*" >>asked
 	case $5 in
@@ -66,18 +74,18 @@ printf '%s\n' "$*" >>asked
 "#;
 
 const RUNNING: &str = r#"{"name":"dev","system":"ubuntu","state":"running","cpus":4,"memoryMB":4096,"usedGB":12.34,"diskGB":40,"drive":"V:",
-"ready":true,"resized":false,"init":"done","docker":false,"user":"me","script":"C:\\Users\\me\\setup.sh","folder":"FOLDER","load":37,"heldMB":2650,"ports":[
+"ready":true,"resized":false,"init":"done","docker":false,"kubernetes":false,"cluster":"","madeForCluster":false,"user":"me","script":"C:\\Users\\me\\setup.sh","folder":"FOLDER","load":37,"heldMB":2650,"ports":[
 {"windows":3000,"machine":3000,"problem":"","added":false},{"windows":8080,"machine":80,"problem":"","added":true},
 {"windows":5432,"machine":5432,"problem":"in use or reserved on Windows","added":false}]}"#;
 const STOPPED: &str = r#"{"name":"build","system":"debian","state":"stopped","cpus":2,"memoryMB":2048,"usedGB":1.9,"diskGB":20,"drive":"",
-"ready":false,"resized":false,"init":"","docker":false,"user":"dev","script":"","folder":"FOLDER","ports":[]}"#;
+"ready":false,"resized":false,"init":"","docker":false,"kubernetes":false,"cluster":"","madeForCluster":false,"user":"dev","script":"","folder":"FOLDER","ports":[]}"#;
 
 const CONTAINERS: &str = r#"{"on":true,"containers":[
-{"id":"aaa","name":"db","project":"","service":"","image":"postgres:18","imageID":"i2","created":1767000000,"state":"exited","exitCode":137,"load":0,"heldMB":0,"ports":[],"volumes":[],"networks":["bridge"],"address":""},
-{"id":"bbb","name":"web","project":"","service":"","image":"nginx:alpine","imageID":"i1","created":1767100000,"state":"running","exitCode":0,"load":3,"heldMB":45,"ports":[80,5432],"volumes":[],"networks":["bridge"],"address":"web.localhost"},
-{"id":"ccc","name":"shop-api-1","project":"shop","service":"api","image":"ghcr.io/shop/api:2","imageID":"i3","created":1767100000,"state":"running","exitCode":0,"load":21,"heldMB":310,"ports":[3000],"volumes":[],"networks":["shop_default"],"address":"api.shop.localhost"},
-{"id":"ddd","name":"shop-db-1","project":"shop","service":"db","image":"postgres:18","imageID":"i2","created":1767100000,"state":"running","exitCode":0,"load":4,"heldMB":128,"ports":[],"volumes":["shop_data"],"networks":["shop_default"],"address":""},
-{"id":"eee","name":"shop-job-1","project":"shop","service":"job","image":"ghcr.io/shop/api:2","imageID":"i3","created":1767100000,"state":"exited","exitCode":1,"load":0,"heldMB":0,"ports":[],"volumes":[],"networks":["shop_default"],"address":""}],
+{"id":"aaa","name":"db","project":"","service":"","image":"postgres:18","imageID":"i2","created":1767000000,"state":"exited","exitCode":137,"load":0,"heldMB":0,"ports":[],"volumes":[],"networks":["bridge"],"address":"","pod":""},
+{"id":"bbb","name":"web","project":"","service":"","image":"nginx:alpine","imageID":"i1","created":1767100000,"state":"running","exitCode":0,"load":3,"heldMB":45,"ports":[80,5432],"volumes":[],"networks":["bridge"],"address":"web.localhost","pod":""},
+{"id":"ccc","name":"shop-api-1","project":"shop","service":"api","image":"ghcr.io/shop/api:2","imageID":"i3","created":1767100000,"state":"running","exitCode":0,"load":21,"heldMB":310,"ports":[3000],"volumes":[],"networks":["shop_default"],"address":"api.shop.localhost","pod":""},
+{"id":"ddd","name":"shop-db-1","project":"shop","service":"db","image":"postgres:18","imageID":"i2","created":1767100000,"state":"running","exitCode":0,"load":4,"heldMB":128,"ports":[],"volumes":["shop_data"],"networks":["shop_default"],"address":"","pod":""},
+{"id":"eee","name":"shop-job-1","project":"shop","service":"job","image":"ghcr.io/shop/api:2","imageID":"i3","created":1767100000,"state":"exited","exitCode":1,"load":0,"heldMB":0,"ports":[],"volumes":[],"networks":["shop_default"],"address":"","pod":""}],
 "images":[{"id":"i1","names":["nginx:alpine"],"mb":74,"created":1766000000},{"id":"i2","names":["postgres:18"],"mb":468,"created":1765000000},
 {"id":"i3","names":["ghcr.io/shop/api:2"],"mb":212,"created":1767000000},{"id":"i4","names":["busybox:latest","busybox:1.37"],"mb":4,"created":1727000000},{"id":"sha256:i5","names":[],"mb":212,"created":1766900000},{"id":"sha256:i6","names":["ghcr.io/shop/api"],"mb":211,"created":1766900000}],
 "volumes":[{"name":"old","project":""},{"name":"shop_data","project":"shop"}],
@@ -99,6 +107,29 @@ const BUILDS: &str = r#"{"cached_steps":3,"completed_at":"2026-12-31T21:40:08Z",
 {"cached_steps":0,"completed_at":"2026-12-31T21:30:04Z","created_at":"2026-12-31T21:30:01Z","name":"shop/web","ref":"default/default/b2","status":"Error","total_steps":4}
 "#;
 
+const KUBE: &str = r#"{"on":true,"nodes":[
+{"name":"kube-1","ready":true,"server":true,"version":"v1.37.4+k3s1","address":"198.19.0.1","cpus":1,"memoryMB":2930},
+{"name":"kube-2","ready":true,"server":false,"version":"v1.37.4+k3s1","address":"198.19.0.2","cpus":1,"memoryMB":2930},
+{"name":"kube-3","ready":false,"server":false,"version":"v1.37.4+k3s1","address":"198.19.0.3","cpus":1,"memoryMB":2930}],
+"workloads":[{"kind":"deployment","namespace":"kube-system","name":"coredns","ready":1,"wanted":1,"images":["rancher/mirrored-coredns-coredns:1.13.1"],"created":1767000000},
+{"kind":"daemonset","namespace":"logs","name":"collector","ready":2,"wanted":3,"images":["fluent-bit:4.2"],"created":1767100000},
+{"kind":"deployment","namespace":"shop","name":"api","ready":2,"wanted":2,"images":["ghcr.io/shop/api:2"],"created":1767100000},
+{"kind":"statefulset","namespace":"shop","name":"db","ready":0,"wanted":1,"images":["postgres:18"],"created":1767100000},
+{"kind":"deployment","namespace":"shop","name":"job","ready":0,"wanted":0,"images":["ghcr.io/shop/api:2"],"created":1767100000}],
+"pods":[{"namespace":"kube-system","name":"coredns-56f6fc8fd7-7x2bq","state":"Running","ready":1,"containers":["coredns"],"restarts":0,"node":"kube-1","created":1767000000},
+{"namespace":"logs","name":"collector-4kq2z","state":"Running","ready":1,"containers":["fluent-bit"],"restarts":0,"node":"kube-1","created":1767100000},
+{"namespace":"shop","name":"api-7d9f8b6c5-k2v8x","state":"Running","ready":2,"containers":["api","proxy"],"restarts":3,"node":"kube-2","created":1767100000},
+{"namespace":"shop","name":"api-7d9f8b6c5-w5m4n","state":"Running","ready":1,"containers":["api","proxy"],"restarts":0,"node":"kube-1","created":1767100000},
+{"namespace":"shop","name":"db-0","state":"Pending","ready":0,"containers":["postgres"],"restarts":0,"node":"","created":1767100000}],
+"services":[{"namespace":"default","name":"kubernetes","type":"ClusterIP","ports":[443],"address":""},
+{"namespace":"shop","name":"api","type":"ClusterIP","ports":[80,8443],"address":"api.shop.k8s.localhost"},
+{"namespace":"shop","name":"db","type":"ClusterIP","ports":[5432],"address":""}]}"#;
+const NO_KUBE: &str = r#"{"on":false,"nodes":[],"workloads":[],"pods":[],"services":[]}"#;
+
+/// What Kubernetes made in the Docker of its machine.
+const OF_KUBERNETES: &str = r#"{"id":"kkk","name":"k8s_api_api-7d9f8b6c5-k2v8x_shop_1_0","project":"","service":"","image":"ghcr.io/shop/api:2","imageID":"i3","created":1767100000,"state":"running","exitCode":0,"load":2,"heldMB":90,"ports":[],"volumes":[],"networks":[],"address":"","pod":"shop/api-7d9f8b6c5-k2v8x/api"},
+{"id":"lll","name":"k8s_job_job-1_shop_1_0","project":"","service":"","image":"ghcr.io/shop/api:2","imageID":"i3","created":1767100000,"state":"exited","exitCode":0,"load":0,"heldMB":0,"ports":[],"volumes":[],"networks":[],"address":"","pod":"shop/job-1/job"},"#;
+
 struct Fake {
     folder: PathBuf,
 }
@@ -115,6 +146,11 @@ impl Fake {
         fake.put("do", "");
         fake.machines(&[]);
         fake.containers(CONTAINERS);
+        fake.kube(KUBE);
+        fake.put(
+            "about",
+            "Name:   db-0\nEvents:\n  Warning  FailedScheduling  0/3 nodes are available: 3 Insufficient memory.\n",
+        );
         fake.put("log", "ready");
         fake.put("inspect", INSPECT);
         fake.put("files", FILES);
@@ -144,6 +180,10 @@ impl Fake {
 
     fn containers(&self, json: &str) {
         self.put("containers", &json.replace('\n', ""));
+    }
+
+    fn kube(&self, json: &str) {
+        self.put("kube", &json.replace('\n', ""));
     }
 
     /// How many of our vm.exe run with these arguments.
@@ -1322,6 +1362,296 @@ fn what_docker_writes_is_understood() {
 }
 
 /// So many that drawing all of them would be felt.
+const WITH_KUBERNETES: &str = "\"docker\":true,\"names\":true,\"kubernetes\":true";
+
+/// A machine of the cluster "kube".
+fn node(number: u32, made: bool, on: bool) -> String {
+    let its = if on { RUNNING } else { STOPPED };
+    let its = its.replace("\"cluster\":\"\"", "\"cluster\":\"kube\",\"names\":true");
+    let its = its.replace("\"madeForCluster\":false", &format!("\"madeForCluster\":{made}"));
+    let its = its.replace("\"kubernetes\":false", &format!("\"kubernetes\":{}", number == 1));
+    let name = format!("\"name\":\"kube-{number}\"");
+    its.replace("\"name\":\"dev\"", &name).replace("\"name\":\"build\"", &name)
+}
+
+fn kube_is_seen(app: &App) -> bool {
+    app.kube().is_some()
+}
+
+/// A window that shows the workloads of the cluster "kube", which has three machines.
+fn with_cluster(fake: &Fake) -> Harness<'static, App> {
+    fake.machines(&[&node(1, true, true), &node(2, true, true), &node(3, false, true)]);
+    let mut window = fake.open();
+    click(&mut window, "Kubernetes");
+    until(&mut window, kube_is_seen);
+    window
+}
+
+#[test]
+fn kubernetes_is_switched_on_with_one_click() {
+    let fake = Fake::new();
+    fake.put(
+        "do",
+        "echo '{\"event\":\"downloading\",\"code\":\"k3s\",\"percent\":37}' >&2; until [ -e go ]; do sleep 0.02; done",
+    );
+    fake.machines(&[RUNNING]);
+    let mut window = fake.open();
+    click(&mut window, "Kubernetes");
+    window.get_by_label("在 dev 啟用 Kubernetes");
+    window.get_by_label_contains("Docker 會一起啟用");
+    click(&mut window, "啟用 Kubernetes");
+    until(&mut window, |app| app.jobs["dev"].percent == Some(37));
+    window.get_by_label("正在下載 Kubernetes…");
+    window.get_by_label("可以關掉這個視窗，它會自己做完。");
+    fake.machines(&[&RUNNING.replace("\"docker\":false,\"kubernetes\":false", WITH_KUBERNETES)]);
+    fake.put("go", "");
+    idle(&mut window);
+    until(&mut window, kube_is_seen);
+    window.get_by_label("api");
+    assert_eq!(fake.asked(), ["kubernetes dev on"]);
+}
+
+#[test]
+fn why_kubernetes_could_not_be_installed_is_in_the_log_of_that_machine() {
+    let fake = Fake::new();
+    let log = fake.folder.join("b/kubernetes.log");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, "curl: (6) Could not resolve host\n").unwrap();
+    let said = format!("b: switching Kubernetes on in b failed: exit code 6\\nOutput: {}", log.display());
+    fake.put(
+        "do",
+        &format!("printf '%s\\n' '{{\"event\":\"error\",\"code\":\"kubernetes\",\"text\":\"{said}\"}}' >&2; exit 1"),
+    );
+    let member = |name: &str| {
+        node(2, true, true).replace("kube-2", name).replace("FOLDER", fake.folder.join(name).to_str().unwrap())
+    };
+    fake.machines(&[&member("a"), &member("b")]);
+    let mut window = fake.open();
+    click(&mut window, "Kubernetes");
+    click(&mut window, "繼續建立");
+    idle(&mut window);
+    window.get_by_label("Kubernetes 沒有設定好。看過記錄後可以再試一次。");
+    click(&mut window, "看記錄");
+    assert_eq!(window.state().page, Page::Machine("b".into(), Tab::Logs));
+    window.get_by_label("curl: (6) Could not resolve host");
+    assert_eq!(fake.asked(), ["cluster kube new --nodes 3 --os ubuntu --cpu 1 --mem 3072M --disk 20G"]);
+}
+
+#[test]
+fn a_cluster_is_three_new_machines_if_the_user_says_nothing() {
+    let fake = Fake::new();
+    let mut window = fake.open();
+    click(&mut window, "Kubernetes");
+    click(&mut window, "建立叢集…");
+    window.get_by_label("會新增 kube-1、kube-2、kube-3。每台都用滿時，記憶體共 9 GB。");
+    click(&mut window, "建立");
+    idle(&mut window);
+    assert_eq!(fake.asked(), ["cluster kube new --nodes 3 --os ubuntu --cpu 1 --mem 3072M --disk 20G"]);
+}
+
+#[test]
+fn a_cluster_takes_machines_that_are_there_and_makes_the_rest() {
+    let fake = Fake::new();
+    let taken = node(1, false, true).replace("\"cluster\":\"kube\"", "\"cluster\":\"\"").replace("kube-1", "own");
+    fake.machines(&[RUNNING, STOPPED, &taken, &node(2, true, true).replace("\"kube\"", "\"other\"")]);
+    let mut window = fake.open();
+    go(&mut window, Page::Cluster);
+    window.get_by_label("它有自己的 Kubernetes。先停用，才能加入。");
+    window.get_by_label("已經是叢集 other 的節點。");
+    click(&mut window, "讓 dev 加入");
+    click(&mut window, "讓 build 加入");
+    write(&mut window, "叢集的名稱", "kube");
+    // Another cluster has a machine with that name.
+    window.get_by_label_contains("會新增 kube-1。");
+    window.state_mut().to_cluster.system = "debian";
+    click(&mut window, "建立");
+    idle(&mut window);
+    let asked = "cluster kube new --nodes 3 --os debian --cpu 1 --mem 3072M --disk 20G dev build";
+    assert_eq!(fake.asked(), [asked]);
+}
+
+#[test]
+fn more_machines_than_nodes_make_more_nodes() {
+    let fake = Fake::new();
+    let all = ["a", "b", "c", "d"].map(|name| STOPPED.replace("\"build\"", &format!("\"{name}\"")));
+    fake.machines(&all.each_ref().map(String::as_str));
+    let mut window = fake.open();
+    go(&mut window, Page::Cluster);
+    ["a", "b", "c", "d"].iter().for_each(|name| click(&mut window, &format!("讓 {name} 加入")));
+    window.get_by_label_contains("不會新增虛擬機");
+    click(&mut window, "建立");
+    idle(&mut window);
+    assert_eq!(fake.asked(), ["cluster kube new --nodes 4 --os ubuntu --cpu 1 --mem 3072M --disk 20G a b c d"]);
+}
+
+#[test]
+fn only_what_was_made_for_a_cluster_is_deleted_with_it() {
+    let fake = Fake::new();
+    let mut window = with_cluster(&fake);
+    window.get_by_label("3 個節點，2 個正常");
+    click(&mut window, "更多 kube");
+    click(&mut window, "刪除叢集…");
+    window.get_by_label(
+        "會刪除 kube-1、kube-2 和裡面所有的檔案，救不回來。kube-3 會留著，但裡面的 Kubernetes 和它的資料會移除。",
+    );
+    assert_eq!(fake.asked().len(), 0);
+    click(&mut window, "刪除");
+    idle(&mut window);
+    assert_eq!(fake.asked(), ["cluster kube rm --yes"]);
+}
+
+#[test]
+fn a_cluster_is_switched_on_as_a_whole() {
+    let fake = Fake::new();
+    fake.machines(&[&node(1, true, false), &node(2, true, false)]);
+    let mut window = fake.open();
+    click(&mut window, "Kubernetes");
+    window.get_by_label("kube 沒有開機");
+    click(&mut window, "開機");
+    idle(&mut window);
+    assert_eq!(fake.asked(), ["cluster kube start"]);
+}
+
+#[test]
+fn workloads_are_changed_and_lead_to_their_pods() {
+    let fake = Fake::new();
+    let mut window = with_cluster(&fake);
+    click(&mut window, "api 多一個 Pod");
+    idle(&mut window);
+    click(&mut window, "db 少一個 Pod");
+    idle(&mut window);
+    assert!(window.query_by_label("collector 多一個 Pod").is_none(), "it runs once on each node");
+    click(&mut window, "更多 api");
+    click(&mut window, "重新啟動");
+    idle(&mut window);
+    click(&mut window, "刪除 api…");
+    click(&mut window, "刪除");
+    idle(&mut window);
+    let all = [
+        "run kube-1 kubectl scale --replicas=3 deployment/api --namespace shop",
+        "run kube-1 kubectl scale --replicas=0 statefulset/db --namespace shop",
+        "run kube-1 kubectl rollout restart deployment/api --namespace shop",
+        "run kube-1 kubectl delete --wait=false deployment/api --namespace shop",
+    ];
+    assert_eq!(fake.asked(), all);
+    click(&mut window, "api");
+    assert_eq!(window.state().page, Page::Kube(Part::Pods));
+    window.get_by_label("api-7d9f8b6c5-k2v8x");
+    assert!(window.query_by_label("db-0").is_none());
+}
+
+#[test]
+fn a_pod_shows_its_log_or_why_it_does_not_run() {
+    let fake = Fake::new();
+    let mut window = with_cluster(&fake);
+    assert_eq!(fake.follows("kubernetes kube-1 watch"), 1);
+    click(&mut window, "Pod");
+    click(&mut window, "api-7d9f8b6c5-k2v8x");
+    until(&mut window, |app| app.pod_log.as_ref().is_some_and(|(_, feed)| !feed.seen.lock().unwrap().lines.is_empty()));
+    window.get_by_label("ready");
+    assert_eq!(fake.asked(), ["kubernetes kube-1 logs shop api-7d9f8b6c5-k2v8x api proxy"]);
+    click(&mut window, "回到 Pod");
+    click(&mut window, "db-0");
+    until(&mut window, |app| app.pod_about.as_ref().is_some_and(|(_, feed)| feed.ended()));
+    window.get_by_label_contains("3 Insufficient memory");
+    assert!(window.state().pod_log.is_none());
+    click(&mut window, "刪除 db-0…");
+    click(&mut window, "刪除");
+    idle(&mut window);
+    assert_eq!(fake.asked().last().unwrap(), "run kube-1 kubectl delete pod db-0 --namespace shop --wait=false");
+    fake.kube(&KUBE.replace("db-0", "db-1"));
+    until(&mut window, |app| app.page == Page::Kube(Part::Pods));
+    go(&mut window, Page::Settings);
+    assert!(window.state().kube.is_none(), "nobody looks at it");
+}
+
+#[test]
+fn one_namespace_can_be_shown() {
+    let fake = Fake::new();
+    let mut window = with_cluster(&fake);
+    let own = window.get_by_label("collector").accesskit_node().bounding_box().unwrap().y0;
+    let of_kubernetes = window.get_by_label("coredns").accesskit_node().bounding_box().unwrap().y0;
+    assert!(own < of_kubernetes, "what Kubernetes needs comes last");
+    click(&mut window, "全部命名空間");
+    click(&mut window, "shop");
+    assert!(window.query_by_label("collector").is_none());
+    window.get_by_label("api");
+    // It has nothing any more.
+    fake.kube(&KUBE.replace("\"shop\"", "\"store\""));
+    until(&mut window, |app| app.kube_space.is_empty());
+    window.get_by_label("collector");
+}
+
+#[test]
+fn services_with_a_page_have_a_name_for_it() {
+    let fake = Fake::new();
+    let mut window = with_cluster(&fake);
+    click(&mut window, "服務");
+    window.get_by_label("用瀏覽器開啟 api.shop.k8s.localhost");
+    assert!(window.get_by_label("刪除 kubernetes…").accesskit_node().is_disabled());
+    fake.machines(&[&node(1, true, true).replace("\"names\":true", "\"names\":false")]);
+    until(&mut window, |app| !app.find("kube-1").unwrap().names);
+    assert!(window.query_by_label_contains("api.shop.k8s.localhost").is_none(), "it leads nowhere");
+}
+
+#[test]
+fn a_yaml_file_goes_to_the_server() {
+    let fake = Fake::new();
+    let yaml = fake.folder.join("shop.yaml");
+    fs::write(&yaml, "kind: Service\n").unwrap();
+    fake.put("do", "cat >applied");
+    fake.machines(&[&RUNNING.replace("\"docker\":false,\"kubernetes\":false", WITH_KUBERNETES)]);
+    let mut window = fake.open_soon(Some(yaml));
+    until(&mut window, |app| app.machines.is_some());
+    click(&mut window, "Kubernetes");
+    until(&mut window, kube_is_seen);
+    click(&mut window, "套用 YAML…");
+    until(&mut window, |app| !app.jobs.is_empty());
+    idle(&mut window);
+    assert_eq!(fake.asked(), ["run dev kubectl apply --filename -"]);
+    assert_eq!(fs::read_to_string(fake.folder.join("applied")).unwrap(), "kind: Service\n");
+}
+
+#[test]
+fn a_kubernetes_that_does_not_answer_yet_is_waited_for() {
+    let fake = Fake::new();
+    fake.kube(NO_KUBE);
+    fake.machines(&[&RUNNING.replace("\"docker\":false,\"kubernetes\":false", WITH_KUBERNETES)]);
+    let mut window = fake.open();
+    click(&mut window, "Kubernetes");
+    until(&mut window, kube_is_seen);
+    window.get_by_label("正在等 Kubernetes 啟動…");
+    fake.kube(KUBE);
+    until(&mut window, |app| app.kube().is_some_and(|kube| kube.on));
+    window.get_by_label("api");
+}
+
+#[test]
+fn the_containers_of_kubernetes_are_left_to_it() {
+    let fake = Fake::new();
+    fake.containers(&CONTAINERS.replace("\"containers\":[\n", &format!("\"containers\":[{OF_KUBERNETES}")));
+    let mut window = with_containers(&fake);
+    window.get_by_label("3 個執行中，共 5 個");
+    assert!(window.query_by_label("shop/job-1/job").is_none());
+    click(&mut window, "Kubernetes 的容器");
+    click(&mut window, "清理…");
+    assert!(window.query_by_label_contains("job-1/job、").is_none());
+    click(&mut window, "取消");
+    for name in ["shop/api-7d9f8b6c5-k2v8x/api", "shop/job-1/job"] {
+        assert!(window.query_by_label(&format!("刪除 {name}…")).is_none());
+        assert!(window.query_by_label(&format!("停止 {name}")).is_none());
+        assert!(window.query_by_label(&format!("啟動 {name}")).is_none());
+    }
+    click(&mut window, "選取");
+    click(&mut window, "全選");
+    assert_eq!(window.state().chosen.as_ref().unwrap().len(), 5);
+    click(&mut window, "完成");
+    click(&mut window, "shop/api-7d9f8b6c5-k2v8x/api");
+    assert_eq!(window.state().page, Page::Container("kkk".into()));
+    window.get_by_label("開啟終端機");
+    assert!(window.query_by_label("停止").is_none());
+}
+
 #[test]
 fn hundreds_of_containers_are_as_fast_as_a_few() {
     let line = CONTAINERS.lines().nth(2).unwrap();
@@ -1584,7 +1914,7 @@ fn every_page_can_be_drawn() {
             let failure = Failure {
                 text: "db：container is marked for removal".into(),
                 again: vec![Work::Start],
-                code: String::new(),
+                ..Failure::default()
             };
             app.failures.insert("dev/aaa".into(), failure);
         }),
@@ -1593,7 +1923,53 @@ fn every_page_can_be_drawn() {
     docker.containers(NO_CONTAINERS);
     picture(&docker, "containers-none-light", Theme::Light, size, show(Page::Docker(Shelf::Containers), |_| {}));
 
+    let kube = Fake::new();
+    kube.machines(&[&dev, &node(1, true, true), &node(2, true, true), &node(3, true, false)]);
+    kube.put("log", &(1..80).map(|n| format!("api   GET /orders/{n} 200\n")).collect::<String>());
+    kube.containers(&CONTAINERS.replace("\"containers\":[\n", &format!("\"containers\":[{OF_KUBERNETES}")));
+    let of_kube = |page: Page, view: View| {
+        move |app: &mut App| {
+            (app.page, app.view) = (page, view);
+            let ready = |app: &App| {
+                app.kube().is_some()
+                    && app.pod_log.as_ref().is_none_or(|(_, feed)| feed.seen.lock().unwrap().lines.len() > 70)
+                    && app.pod_about.as_ref().is_none_or(|(_, feed)| feed.ended())
+            };
+            let begin = Instant::now();
+            app.follow_kube();
+            while !ready(app) && begin.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+                app.follow_kube();
+            }
+        }
+    };
+    for (theme, suffix) in [(Theme::Dark, "dark"), (Theme::Light, "light")] {
+        for (name, part) in
+            [("workloads", Part::Workloads), ("pods", Part::Pods), ("services", Part::Services), ("nodes", Part::Nodes)]
+        {
+            for (small_or_not, size) in [("", size), ("-small", small)] {
+                let name = format!("kube-{name}{small_or_not}-{suffix}");
+                picture(&kube, &name, theme, size, of_kube(Page::Kube(part), View::Log));
+            }
+        }
+        let pod = |name: &str| Page::Pod("shop".into(), name.into());
+        let (first, second) = (pod("api-7d9f8b6c5-k2v8x"), pod("db-0"));
+        picture(&kube, &format!("pod-log-{suffix}"), theme, size, of_kube(first, View::Log));
+        picture(&kube, &format!("pod-about-{suffix}"), theme, small, of_kube(second, View::Info));
+        picture(&kube, &format!("cluster-{suffix}"), theme, size, |app| app.page = Page::Cluster);
+        picture(&kube, &format!("cluster-small-{suffix}"), theme, small, |app| app.page = Page::Cluster);
+        picture(&fake, &format!("kube-off-{suffix}"), theme, size, |app| app.page = Page::Kube(Part::Workloads));
+        picture(
+            &kube,
+            &format!("containers-kube-{suffix}"),
+            theme,
+            size,
+            show(Page::Docker(Shelf::Containers), |app| app.closed.clear()),
+        );
+    }
+
     let empty = Fake::new();
+    picture(&empty, "kube-none-dark", Theme::Dark, size, |app| app.page = Page::Kube(Part::Workloads));
     empty.put("qemu", r#"{"path":""}"#);
     picture(&empty, "empty-dark", Theme::Dark, size, |_| {});
     empty.put("do", "echo '{\"event\":\"downloading\",\"code\":\"qemu\",\"percent\":37}' >&2; sleep 1");

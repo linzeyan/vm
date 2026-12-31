@@ -10,11 +10,12 @@ use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, Layout, Panel, RichText, Ui, vec2};
 
-use crate::docker::{BUILDS, Show, Sort, ToRun};
+use crate::docker::{BUILDS, KUBERNETES, Show, Sort, ToRun};
 use crate::host::{
-    self, About, Computer, Container, Docker, Feed, Host, ITSELF, Inside, Machine, Message, New, Notice, Power,
-    SYSTEMS, Size, Tail, Work, system_name,
+    self, About, Cluster, Computer, Container, Docker, Feed, Host, ITSELF, Inside, Kube, Machine, Message, New, Notice,
+    Pod, Power, SYSTEMS, Size, Tail, Work, system_name,
 };
+use crate::kube::{self, Part, Place};
 use crate::look::{self, GAP, Kind, button, button_with, choice, dim, entry, icon, icon_button, look};
 use crate::pages::{Log, gigabytes};
 
@@ -32,6 +33,11 @@ pub enum Page {
     Build(String, String),
     /// A container that is not there yet.
     Run,
+    Kube(Part),
+    /// By its namespace and its name.
+    Pod(String, String),
+    /// A cluster that is not there yet.
+    Cluster,
     New,
     Settings,
 }
@@ -80,7 +86,7 @@ impl Shelf {
 
     fn count(self, docker: &Docker) -> Option<usize> {
         match self {
-            Self::Containers => Some(docker.containers.len()),
+            Self::Containers => Some(docker.containers.iter().filter(|its| its.pod.is_empty()).count()),
             Self::Images => Some(docker.images.len()),
             Self::Volumes => Some(docker.volumes.len()),
             Self::Networks => Some(docker.networks.len()),
@@ -117,10 +123,13 @@ pub struct Job {
 }
 
 /// What went wrong the last time.
+#[derive(Default)]
 pub struct Failure {
     pub text: String,
     pub again: Vec<Work>,
     pub code: String,
+    /// The machine whose log says more, if the job was about several.
+    pub of: Option<String>,
 }
 
 /// A file or folder that the user is asked for.
@@ -132,6 +141,8 @@ pub enum Pick {
     QemuZip,
     /// An image, for this machine.
     Image(String),
+    /// What the Kubernetes of this machine is to have.
+    Yaml(String),
     /// Where to put what a command in this job writes, and how that is to be called.
     Save {
         job: String,
@@ -237,6 +248,17 @@ pub struct App {
     pub chosen: Option<BTreeSet<String>>,
     pub to_run: ToRun,
     pub to_pull: String,
+    /// The Kubernetes that is shown, if the user chose one.
+    pub kube_of: Option<Place>,
+    /// What is in it, by the machine with its server.
+    pub kube: Option<(String, Feed<Option<Arc<Kube>>>)>,
+    /// Of this pod.
+    pub pod_log: Option<(String, Feed<Tail>)>,
+    /// What Kubernetes knows about a pod, by its name and its state.
+    pub pod_about: Option<(String, Feed<Vec<u8>>)>,
+    /// The namespace that is shown, or nothing for all.
+    pub kube_space: String,
+    pub to_cluster: Cluster,
     pub editor: Option<PathBuf>,
     pub copied: Option<(String, Instant)>,
     pub cpus: u32,
@@ -289,10 +311,16 @@ impl App {
             sort: (Sort::Name, false),
             search: String::new(),
             search_log: String::new(),
-            closed: BTreeSet::new(),
+            closed: BTreeSet::from([KUBERNETES.into()]),
             chosen: None,
             to_run: ToRun::default(),
             to_pull: String::new(),
+            kube_of: None,
+            kube: None,
+            pod_log: None,
+            pod_about: None,
+            kube_space: String::new(),
+            to_cluster: kube::blank(),
             editor: host::editor(),
             copied: None,
             cpus: host::all_cpus(),
@@ -329,6 +357,7 @@ impl App {
                 Pick::ScriptFor(machine) => self.start(&machine, Work::Init(path)),
                 Pick::QemuFolder | Pick::QemuZip => self.start(ITSELF, Work::Qemu(path)),
                 Pick::Image(machine) => self.bring_image(&machine, path.into()),
+                Pick::Yaml(machine) => self.apply(&machine, path.into()),
                 Pick::Save { job, what, args, .. } => self.save(&job, what, args, path.into()),
                 Pick::FileFor { job, container, folder } => self.bring_file(&job, &container, &folder, path.into()),
             }
@@ -379,19 +408,25 @@ impl App {
         self.docker.as_ref()?.1.seen.lock().expect("no thread panics").clone()
     }
 
-    /// Whether the machine, or its Docker, is about to be off.
-    fn goes_off(&self, machine: &str) -> bool {
-        let ends = |work: &Work| matches!(work, Work::Stop | Work::Cut | Work::Delete | Work::Docker(false));
-        self.jobs.get(machine).is_some_and(|job| job.all.iter().any(ends))
+    pub fn kube(&self) -> Option<Arc<Kube>> {
+        self.kube.as_ref()?.1.seen.lock().expect("no thread panics").clone()
+    }
+
+    /// Whether the machine, or its Docker or Kubernetes, is about to be off.
+    fn goes_off(&self, machine: &Machine) -> bool {
+        let ends = |work: &Work| match work {
+            Work::Stop | Work::Cut | Work::Delete | Work::Docker(false) | Work::Kubernetes(false) => true,
+            Work::OfCluster(_, what) => *what != "start",
+            _ => false,
+        };
+        let of_cluster = Place::cluster(&machine.cluster).job();
+        let jobs = [&machine.name, &of_cluster].into_iter().filter_map(|job| self.jobs.get(job));
+        jobs.flat_map(|job| &job.all).any(ends)
     }
 
     /// Keeps what vm.exe tells about Docker the same as what the page shows.
     pub fn follow_docker(&mut self) {
-        const PAUSE: Duration = Duration::from_secs(3);
-        fn over<T>(feed: &Feed<T>) -> bool {
-            feed.ended() && feed.since.elapsed() > PAUSE
-        }
-        let on = |its: &&Machine| its.docker && its.power == Power::On && !self.goes_off(&its.name);
+        let on = |its: &&Machine| its.docker && its.power == Power::On && !self.goes_off(its);
         let machine = self.docker_machine().filter(on);
         let machine = machine.map(|its| its.name.clone());
         let same = self.docker.as_ref().map(|(name, _)| name) == machine.as_ref();
@@ -455,6 +490,46 @@ impl App {
         }
     }
 
+    /// Keeps what vm.exe tells about Kubernetes the same as what the page shows. Without its pages it is not asked.
+    pub fn follow_kube(&mut self) {
+        let shown = matches!(self.page, Page::Kube(_) | Page::Pod(..));
+        let place = self.place().filter(|_| shown);
+        let on = |its: &&Machine| its.power == Power::On && !self.goes_off(its);
+        let server = place.and_then(|place| self.server(&place).filter(on).map(|its| its.name.clone()));
+        let same = self.kube.as_ref().map(|(name, _)| name) == server.as_ref();
+        if !same || self.kube.as_ref().is_some_and(|(_, feed)| over(feed)) {
+            self.kube = server.clone().map(|name| (name.clone(), self.host.watch_kube(&name)));
+        }
+        let Some((server, kube)) = server.zip(self.kube()).filter(|(_, kube)| kube.on) else {
+            (self.pod_log, self.pod_about) = (None, None);
+            return;
+        };
+        let pod = if let Page::Pod(space, name) = &self.page {
+            let pod = kube.pods.iter().find(|its| its.space == *space && its.name == *name);
+            if pod.is_none() {
+                self.page = Page::Kube(Part::Pods);
+            }
+            pod
+        } else {
+            None
+        };
+        let known_as = |its: &Pod| format!("{}/{}", its.space, its.name);
+        let of_log = pod.filter(|_| self.view == View::Log);
+        let again = self.pod_log.as_ref().is_some_and(|(_, feed)| over(feed) && feed.failure().is_none());
+        if again || self.pod_log.as_ref().map(|(name, _)| name) != of_log.map(known_as).as_ref() {
+            self.pod_log = of_log.map(|its| (known_as(its), self.host.follow_pod(&server, its)));
+        }
+        let of_about = pod.filter(|_| self.view != View::Log);
+        let state = of_about.map(|its| format!("{} {} {}", known_as(its), its.state, its.restarts));
+        if self.pod_about.as_ref().map(|(state, _)| state) != state.as_ref() {
+            let ask = |its: &Pod| {
+                let command = ["kubectl", "describe", "pod", &its.name, "--namespace", &its.space];
+                self.host.answer(&server, &command)
+            };
+            self.pod_about = state.zip(of_about.map(ask));
+        }
+    }
+
     fn remember(&mut self, docker: &Docker) {
         let now = Instant::now();
         self.used.retain(|id, _| docker.containers.iter().any(|its| its.id == *id));
@@ -492,8 +567,10 @@ impl App {
             self.host.learn_about();
         }
         let failure = match done {
-            Ok(()) => job.warning.map(|text| Failure { text, again: Vec::new(), code: String::new() }),
+            Ok(()) => job.warning.map(|text| Failure { text, ..Failure::default() }),
             Err(notice) => {
+                let said = |its: &&Machine| notice.text.contains(&*its.folder.to_string_lossy());
+                let of = self.machines.iter().flatten().find(said).map(|its| its.name.clone());
                 let mut text = notice.say(&machine).unwrap_or_default();
                 if let Some(about) = job.all.last().and_then(Work::about) {
                     text = format!("{about}：{text}");
@@ -501,7 +578,7 @@ impl App {
                 let made = self.find(&machine).is_some();
                 // A machine that is there cannot be made again.
                 let again = job.all.into_iter().filter(|work| !(made && matches!(work, Work::New(_)))).collect();
-                Some(Failure { text, again, code: notice.code })
+                Some(Failure { text, again, code: notice.code, of })
             }
         };
         if let Some(failure) = failure {
@@ -590,6 +667,7 @@ impl App {
         self.hear();
         self.look_at_computer(ui);
         self.follow_docker();
+        self.follow_kube();
         if !matches!(self.page, Page::Docker(_)) {
             self.chosen = None;
         }
@@ -612,6 +690,9 @@ impl App {
                 Page::Project(name) => self.project_page(ui, &name),
                 Page::Build(id, name) => self.build_page(ui, &id, &name),
                 Page::Run => self.run_page(ui),
+                Page::Kube(part) => self.kube_page(ui, part),
+                Page::Pod(space, name) => self.pod_page(ui, &space, &name),
+                Page::Cluster => self.cluster_page(ui),
                 Page::New => self.new_page(ui),
                 Page::Settings => self.settings_page(ui),
             }
@@ -692,14 +773,23 @@ impl App {
         for (name, system) in all {
             let (state, color) = self.state(&name, look(ui));
             let open = matches!(&self.page, Page::Machine(shown, _) if *shown == name);
-            let about =
-                if self.jobs.contains_key(&name) { state } else { format!("{} · {state}", system_name(&system)) };
+            let cluster = self.find(&name).map(|its| its.cluster.as_str()).filter(|cluster| !cluster.is_empty());
+            let what = cluster.map_or_else(|| system_name(&system).into(), |cluster| format!("叢集 {cluster}"));
+            let about = if self.jobs.contains_key(&name) { state } else { format!("{what} · {state}") };
             if entry(ui, &name, &about, Some(color), open).clicked() && !open {
                 self.page = Page::Machine(name, Tab::Overview);
             }
         }
         if self.docker_machine().is_some() {
             self.shelves(ui);
+        }
+        if self.machines.is_some() {
+            ui.add_space(12.0);
+            let open = matches!(self.page, Page::Kube(_) | Page::Pod(..) | Page::Cluster);
+            if look::shelf(ui, icon::KUBERNETES, "Kubernetes", None, open).clicked() {
+                self.search.clear();
+                self.page = Page::Kube(Part::Workloads);
+            }
         }
     }
 
@@ -776,7 +866,12 @@ impl App {
 
     fn ask(&mut self, ui: &mut Ui) {
         let Some(question) = self.question.clone() else { return };
+        let is_node = |name: &str| self.find(name).is_some_and(|its| !its.cluster.is_empty());
         let (heading, text, yes) = match &question {
+            Question::Delete(name) if is_node(name) => {
+                let text = "裡面所有的檔案都會一起刪掉，救不回來。它的叢集會少一個節點。";
+                (format!("要刪除 {name} 嗎？"), text, "刪除")
+            }
             Question::Delete(name) => (format!("要刪除 {name} 嗎？"), "裡面所有的檔案都會一起刪掉，救不回來。", "刪除"),
             Question::Cut(name) => {
                 (format!("要強制關機 {name} 嗎？"), "就像直接拔掉電源，還沒存的檔案會不見。", "強制關機")
@@ -869,9 +964,15 @@ impl App {
             && let Err(why) = host::open_shell(&self.host.program, &name, None)
         {
             let text = format!("沒辦法開啟終端機：{why}");
-            self.failures.insert(name, Failure { text, again: Vec::new(), code: String::new() });
+            self.failures.insert(name, Failure { text, ..Failure::default() });
         }
     }
+}
+
+/// Whether it is time to ask again.
+fn over<T>(feed: &Feed<T>) -> bool {
+    const PAUSE: Duration = Duration::from_secs(3);
+    feed.ended() && feed.since.elapsed() > PAUSE
 }
 
 pub const USER: &str = "dev";

@@ -55,10 +55,12 @@ pub struct ToRun {
 }
 
 /// What something in a machine is about, for the name of its job. With a "+" its progress has a card of its own.
-const NEW: &str = "+";
+pub const NEW: &str = "+";
 /// How long Docker may take after the machine is on, before we call it a problem.
-const STARTS: Duration = Duration::from_secs(30);
+pub const STARTS: Duration = Duration::from_secs(30);
 const PROJECT: &str = "project:";
+/// In the place of the name of a project, for the containers that Kubernetes made. Compose allows no such name.
+pub const KUBERNETES: &str = "Kubernetes:";
 /// What a change of the list of builds is about.
 pub const BUILDS: &str = "建置記錄";
 
@@ -66,7 +68,7 @@ const TALL: f32 = 52.0;
 /// The same for files.
 const FLAT: f32 = 36.0;
 const TILE: f32 = 32.0;
-const BUTTONS: f32 = 4.0 * look::HEIGHT + 3.0 * 4.0;
+pub const BUTTONS: f32 = 4.0 * look::HEIGHT + 3.0 * 4.0;
 const BUILT_IN: [&str; 3] = ["bridge", "host", "none"];
 const EXAMPLE: &str = "docker run -d -p 8080:80 nginx";
 
@@ -102,7 +104,7 @@ enum Line<'a> {
 
 /// What a click on a line of a table does.
 #[derive(Clone, Copy, PartialEq)]
-enum Click {
+pub enum Click {
     Nothing,
     Opens,
     /// With whether it is chosen, or nothing if only a part of it is.
@@ -110,20 +112,20 @@ enum Click {
 }
 
 /// The command line of Windows has room for some hundred ids.
-fn for_all(what: &str, begin: &str, command: &[&str], all: &[&str]) -> Vec<Work> {
+pub fn for_all(what: &str, begin: &str, command: &[&str], all: &[&str]) -> Vec<Work> {
     all.chunks(100).map(|some| order(what, begin, &[command, some].concat())).collect()
 }
 
-fn order(what: &str, begin: &str, args: &[&str]) -> Work {
+pub fn order(what: &str, begin: &str, args: &[&str]) -> Work {
     order_with(what, begin, args, None)
 }
 
-fn order_with(what: &str, begin: &str, args: &[&str], file: Option<Through>) -> Work {
+pub fn order_with(what: &str, begin: &str, args: &[&str], file: Option<Through>) -> Work {
     let args = args.iter().map(|arg| arg.to_string()).collect();
     Work::Order(Order { what: what.into(), begin: begin.into(), args, file })
 }
 
-fn file_name(path: &Path) -> String {
+pub fn file_name(path: &Path) -> String {
     path.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
@@ -135,7 +137,7 @@ fn for_windows(name: &str, end: &str) -> String {
 }
 
 /// "nginx" of "docker.io/library/nginx:alpine".
-fn short(image: &str) -> &str {
+pub fn short(image: &str) -> &str {
     let last = image.rsplit('/').next().unwrap_or(image);
     last.split([':', '@']).next().unwrap_or(last)
 }
@@ -189,7 +191,7 @@ fn has_name(machine: &Machine, container: &Container) -> bool {
     machine.names && !container.address.is_empty()
 }
 
-fn ago(seconds: u64) -> String {
+pub fn ago(seconds: u64) -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs());
     match now.saturating_sub(seconds) / 60 {
         0 => "剛剛".into(),
@@ -316,14 +318,14 @@ impl ToRun {
 }
 
 /// The space of a page that has a table or a log, which scrolls by itself.
-fn whole<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
+pub fn whole<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
     let margin = Margin { left: 28, right: 28, top: 20, bottom: 20 };
     Frame::new().inner_margin(margin).show(ui, content).inner
 }
 
 /// The name of a page, what is known about it, and what can be done with it. Returns whether to go back.
 /// `back` says where the button at the left leads, if there is to be one.
-fn top(ui: &mut Ui, back: &str, name: &str, about: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) -> bool {
+pub fn top(ui: &mut Ui, back: &str, name: &str, about: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) -> bool {
     let size = vec2(ui.available_width(), look::HEIGHT);
     let bar = ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
         right(ui);
@@ -343,26 +345,30 @@ fn top(ui: &mut Ui, back: &str, name: &str, about: impl FnOnce(&mut Ui), right: 
     bar.inner
 }
 
-fn count(text: String) -> impl FnOnce(&mut Ui) {
+pub fn count(text: String) -> impl FnOnce(&mut Ui) {
     move |ui| {
         dim(ui, text);
     }
 }
 
 /// A page with nothing but what to do next. Returns whether the user wants that.
-fn invite(ui: &mut Ui, name: &str, about: &str, action: &str) -> bool {
+pub fn invite(ui: &mut Ui, name: &str, about: &str, action: &str) -> bool {
+    invite_with(ui, name, about, |ui| !action.is_empty() && button(ui, Kind::Main, action).clicked())
+}
+
+pub fn invite_with<R>(ui: &mut Ui, name: &str, about: &str, actions: impl FnOnce(&mut Ui) -> R) -> R {
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.28).max(20.0));
         ui.label(RichText::new(name).family(look::bold()).size(18.0));
         ui.add(Label::new(about).wrap());
         ui.add_space(GAP);
-        !action.is_empty() && button(ui, Kind::Main, action).clicked()
+        actions(ui)
     })
     .inner
 }
 
 /// `draw` draws the line of that number, and before all of them what is above them.
-fn table(ui: &mut Ui, id: &str, count: usize, draw: impl FnMut(&mut Ui, Option<usize>)) {
+pub fn table(ui: &mut Ui, id: &str, count: usize, draw: impl FnMut(&mut Ui, Option<usize>)) {
     table_with(ui, id, TALL, count, draw);
 }
 
@@ -378,7 +384,7 @@ fn table_with(ui: &mut Ui, id: &str, high: f32, count: usize, mut draw: impl FnM
 }
 
 /// The space of a line of a table.
-fn space(ui: &mut Ui, id: &str, name: &str, click: Click) -> (Rect, Response) {
+pub fn space(ui: &mut Ui, id: &str, name: &str, click: Click) -> (Rect, Response) {
     space_of(ui, TALL, id, name, click)
 }
 
@@ -403,7 +409,7 @@ fn space_of(ui: &mut Ui, high: f32, id: &str, name: &str, click: Click) -> (Rect
 }
 
 /// The place for the buttons of a line. The first one is at the right.
-fn buttons(ui: &mut Ui, rect: Rect, id: &str) -> Ui {
+pub fn buttons(ui: &mut Ui, rect: Rect, id: &str) -> Ui {
     let right = Rect::from_min_max(pos2(rect.right() - 12.0 - BUTTONS, rect.top()), rect.max - vec2(12.0, 0.0));
     ui.interact(right, ui.id().with((id, "buttons")), Sense::click());
     let layout = Layout::right_to_left(Align::Center);
@@ -412,13 +418,22 @@ fn buttons(ui: &mut Ui, rect: Rect, id: &str) -> Ui {
     inside
 }
 
-fn two_lines(ui: &Ui, left: f32, right: f32, y: f32, name: &str, about: &str) {
+pub fn two_lines(ui: &Ui, left: f32, right: f32, y: f32, name: &str, about: &str) {
     words(ui, pos2(left, y), Align2::LEFT_BOTTOM, name, Words::Name, right - left);
     words(ui, pos2(left, y + 1.0), Align2::LEFT_TOP, about, Words::Small, right - left);
 }
 
-fn tile_at(rect: Rect, left: f32) -> Rect {
+pub fn tile_at(rect: Rect, left: f32) -> Rect {
     Rect::from_min_size(pos2(left, rect.center().y - TILE / 2.0), vec2(TILE, TILE))
+}
+
+/// In the corner of its tile, on what a line has behind it.
+pub fn state_dot(ui: &Ui, rect: Rect, tile: Rect, color: Option<Color32>) {
+    let colors = look(ui);
+    let corner = tile.right_bottom() - vec2(3.0, 3.0);
+    let behind = if ui.rect_contains_pointer(rect) { colors.hover } else { colors.card };
+    ui.painter().circle_filled(corner, 7.0, behind);
+    look::dot(ui, corner, color);
 }
 
 /// A line of a table that is not about containers. Returns the place for its buttons, if there are to be any.
@@ -448,7 +463,7 @@ fn thing(
     (app.chosen.is_none() && click == Click::Nothing).then(|| buttons(ui, rect, id))
 }
 
-fn plain_tile(ui: &Ui, rect: Rect, icon: &str) {
+pub fn plain_tile(ui: &Ui, rect: Rect, icon: &str) {
     let colors = look(ui);
     ui.painter().rect_filled(rect, 7.0, colors.chosen);
     icon_in(ui, rect, icon, 15.0, colors.accent);
@@ -465,8 +480,8 @@ fn some(names: &[&str]) -> String {
 fn users(all: &[&Container]) -> String {
     match all {
         [] => "沒有容器在用".into(),
-        [one] => format!("{} 在用", one.name),
-        [first, rest @ ..] => format!("{} 和另外 {} 個在用", first.name, rest.len()),
+        [one] => format!("{} 在用", one.known_as()),
+        [first, rest @ ..] => format!("{} 和另外 {} 個在用", first.known_as(), rest.len()),
     }
 }
 
@@ -582,7 +597,7 @@ impl App {
     }
 
     /// What is being done with a machine and what is in it.
-    fn all_news(&mut self, ui: &mut Ui, machine: &str) {
+    pub fn all_news(&mut self, ui: &mut Ui, machine: &str) {
         self.news(ui, machine);
         let (about, own) = (format!("{machine}/"), format!("{machine}/{NEW}"));
         let jobs = self.jobs.keys().filter(|job| job.starts_with(&own));
@@ -692,7 +707,8 @@ impl App {
         if self.chosen.is_some() {
             self.top_of_chosen_containers(ui, &machine.name, all);
         } else {
-            self.top_of_containers(ui, &machine.name, all);
+            let own: Vec<_> = all.iter().filter(|its| its.pod.is_empty()).collect();
+            self.top_of_containers(ui, &machine.name, &own);
         }
         self.all_news(ui, &machine.name);
         if all.is_empty() {
@@ -719,8 +735,10 @@ impl App {
 
     fn top_of_chosen_containers(&mut self, ui: &mut Ui, machine: &str, all: &[Container]) {
         let found = self.lines(all).into_iter().flat_map(|line| match line {
+            Line::Project(KUBERNETES, ..) => Vec::new(),
             Line::Project(name, _, found) if self.closed.contains(name) && self.search.trim().is_empty() => found,
             Line::Project(..) => Vec::new(),
+            Line::Container(its) if !its.pod.is_empty() => Vec::new(),
             Line::Container(its) => vec![its],
         });
         let found: Vec<_> = found.map(|its| its.id.as_str()).collect();
@@ -753,7 +771,7 @@ impl App {
         });
     }
 
-    fn top_of_containers(&mut self, ui: &mut Ui, machine: &str, all: &[Container]) {
+    fn top_of_containers(&mut self, ui: &mut Ui, machine: &str, all: &[&Container]) {
         let running = all.iter().filter(|its| its.runs()).count();
         let about =
             if all.is_empty() { String::new() } else { format!("{running} 個執行中，共 {} 個", all.len()) };
@@ -793,7 +811,7 @@ impl App {
         let has = |text: &str| text.to_lowercase().contains(&search);
         let wanted = |its: &&Container| {
             (self.show == Show::All || its.runs() == (self.show == Show::Running))
-                && (search.is_empty() || has(&its.name) || has(&its.image) || has(&its.project))
+                && (search.is_empty() || has(its.known_as()) || has(&its.image) || has(&its.project))
         };
         let (sort, down) = self.sort;
         let amount = |its: &[&Container]| match sort {
@@ -808,22 +826,23 @@ impl App {
             if down { order.reverse() } else { order }.then(a.1.cmp(b.1))
         };
         let mut projects = BTreeMap::<&str, Vec<&Container>>::new();
-        all.iter().for_each(|its| projects.entry(&its.project).or_default().push(its));
-        projects.values_mut().for_each(|its| its.sort_by(|a, b| place((&[*a], &a.name), (&[*b], &b.name))));
+        let of = |its: &'a Container| if its.pod.is_empty() { its.project.as_str() } else { KUBERNETES };
+        all.iter().for_each(|its| projects.entry(of(its)).or_default().push(its));
+        projects.values_mut().for_each(|its| its.sort_by(|a, b| place((&[*a], a.known_as()), (&[*b], b.known_as()))));
         let alone = projects.remove("").unwrap_or_default();
+        let of_kubernetes = projects.remove(KUBERNETES);
         let mut projects: Vec<_> = projects.into_iter().collect();
         projects.sort_by(|a, b| place((&a.1, a.0), (&b.1, b.0)));
 
-        let mut lines = Vec::new();
-        for (name, its) in projects {
+        let group = |(name, its): (&'a str, Vec<&'a Container>)| {
             let open = !search.is_empty() || !self.closed.contains(name);
             let inside: Vec<_> = its.iter().copied().filter(wanted).collect();
-            if !inside.is_empty() {
-                lines.push(Line::Project(name, its, inside.clone()));
-                lines.extend(inside.into_iter().filter(|_| open).map(Line::Container));
-            }
-        }
+            let head = (!inside.is_empty()).then(|| Line::Project(name, its, inside.clone()));
+            head.into_iter().chain(inside.into_iter().filter(move |_| open).map(Line::Container)).collect::<Vec<_>>()
+        };
+        let mut lines: Vec<_> = projects.into_iter().flat_map(group).collect();
         lines.extend(alone.into_iter().filter(wanted).map(Line::Container));
+        lines.extend(of_kubernetes.map(|its| (KUBERNETES, its)).into_iter().flat_map(group));
         lines
     }
 
@@ -868,8 +887,10 @@ impl App {
     fn project_line(&mut self, ui: &mut Ui, machine: &Machine, name: &str, its: &[&Container], found: &[&Container]) {
         let id = format!("{PROJECT}{name}");
         let ids: Vec<_> = found.iter().map(|its| its.id.as_str()).collect();
-        let click = self.click_of(ui, &ids, true, Click::Opens);
-        let (rect, response) = space(ui, &id, name, click);
+        let of_kubernetes = name == KUBERNETES;
+        let shown = if of_kubernetes { "Kubernetes 的容器" } else { name };
+        let click = self.click_of(ui, &ids, !of_kubernetes, Click::Opens);
+        let (rect, response) = space(ui, &id, shown, click);
         let columns = Columns::of(rect);
         let open = !self.search.trim().is_empty() || !self.closed.contains(name);
         let arrow = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(12.0, 12.0));
@@ -877,14 +898,15 @@ impl App {
         let tile = tile_at(rect, rect.left() + 32.0);
         match click {
             Click::Chooses(on) => look::check(ui, tile, on),
-            _ => plain_tile(ui, tile, icon::PROJECT),
+            _ => plain_tile(ui, tile, if of_kubernetes { icon::KUBERNETES } else { icon::PROJECT }),
         }
         let running = its.iter().filter(|its| its.runs()).count();
         let about = match self.jobs.get(&format!("{}/{id}", machine.name)) {
             Some(job) => job.text.trim_end_matches('…').to_string(),
+            None if of_kubernetes => format!("{running} 個執行中，由它自己啟動和停止"),
             None => format!("Compose · {running} 個執行中，共 {} 個", its.len()),
         };
-        two_lines(ui, tile.right() + 12.0, columns.name_ends(), rect.center().y, name, &about);
+        two_lines(ui, tile.right() + 12.0, columns.name_ends(), rect.center().y, shown, &about);
         if running > 0 {
             let sum = |value: fn(&Container) -> u32| its.iter().map(|its| value(its)).sum();
             Self::usage(ui, rect, &columns, sum(|its| its.load), sum(|its| its.held));
@@ -895,10 +917,12 @@ impl App {
             }
             return;
         }
-        let mut right = buttons(ui, rect, &id);
-        self.project_buttons(&mut right, machine, name, its);
-        if icon_button(&mut right, icon::LOG, &format!("看 {name} 的記錄")).clicked() {
-            self.open(Page::Project(name.into()));
+        if !of_kubernetes {
+            let mut right = buttons(ui, rect, &id);
+            self.project_buttons(&mut right, machine, name, its);
+            if icon_button(&mut right, icon::LOG, &format!("看 {name} 的記錄")).clicked() {
+                self.open(Page::Project(name.into()));
+            }
         }
         if response.clicked() && !self.closed.remove(name) {
             self.closed.insert(name.into());
@@ -953,23 +977,21 @@ impl App {
     }
 
     fn container_line(&mut self, ui: &mut Ui, machine: &Machine, its: &Container) {
-        let click = self.click_of(ui, &[&its.id], true, Click::Opens);
-        let (rect, response) = space(ui, &its.id, &its.name, click);
+        let own = its.pod.is_empty();
+        let click = self.click_of(ui, &[&its.id], own, Click::Opens);
+        let (rect, response) = space(ui, &its.id, its.known_as(), click);
         let (colors, columns) = (look(ui), Columns::of(rect));
-        let inset = if its.project.is_empty() { 12.0 } else { 32.0 };
+        let inset = if its.project.is_empty() && own { 12.0 } else { 32.0 };
         let tile = tile_at(rect, rect.left() + inset);
         let (state, color) = self.state_of(&machine.name, its, colors);
         if let Click::Chooses(on) = click {
             look::check(ui, tile, on);
         } else {
             tile_of(ui, tile, short(&its.image));
-            let corner = tile.right_bottom() - vec2(3.0, 3.0);
-            let behind = if ui.rect_contains_pointer(rect) { colors.hover } else { colors.card };
-            ui.painter().circle_filled(corner, 7.0, behind);
-            look::dot(ui, corner, color);
+            state_dot(ui, rect, tile, color);
         }
         let about = format!("{state} · {}", its.image);
-        two_lines(ui, tile.right() + 12.0, columns.name_ends(), rect.center().y, &its.name, &about);
+        two_lines(ui, tile.right() + 12.0, columns.name_ends(), rect.center().y, its.known_as(), &about);
         let addresses = addresses(machine, its);
         if let Some(ports) = columns.ports {
             let y = rect.center().y;
@@ -996,6 +1018,9 @@ impl App {
         self.container_menu(&mut right, machine, its, true);
         let ui = &mut right;
         ui.add_enabled_ui(!self.is_busy(&machine.name, its), |ui| {
+            if !own {
+                return;
+            }
             if icon_button(ui, icon::DELETE, &format!("刪除 {}…", its.name)).clicked() {
                 self.ask_all_of(&machine.name, its);
             }
@@ -1016,7 +1041,7 @@ impl App {
         }
     }
 
-    fn open(&mut self, page: Page) {
+    pub fn open(&mut self, page: Page) {
         self.search_log.clear();
         self.path = "/".into();
         self.page = page;
@@ -1041,8 +1066,8 @@ impl App {
     /// What is wanted less often. `shell` is whether that is in here too.
     fn container_menu(&mut self, ui: &mut Ui, machine: &Machine, its: &Container, shell: bool) {
         let job = format!("{}/{}", machine.name, its.id);
-        let busy = self.is_busy(&machine.name, its);
-        let more = icon_button(ui, icon::MORE, &format!("更多 {}", its.name));
+        let (own, busy) = (its.pod.is_empty(), self.is_busy(&machine.name, its));
+        let more = icon_button(ui, icon::MORE, &format!("更多 {}", its.known_as()));
         egui::Popup::menu(&more).show(|ui| {
             ui.set_min_width(180.0);
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -1055,7 +1080,7 @@ impl App {
                 });
             }
             ui.add_enabled_ui(!busy, |ui| {
-                if button_with(ui, Kind::Quiet, icon::RESTART, "重新啟動").clicked() {
+                if own && button_with(ui, Kind::Quiet, icon::RESTART, "重新啟動").clicked() {
                     self.start(&job, order(&its.name, "正在重新啟動…", &["docker", "restart", &its.id]));
                     ui.close();
                 }
@@ -1070,7 +1095,7 @@ impl App {
                 ui.copy_text(its.name.clone());
                 ui.close();
             }
-            if !shell {
+            if !shell && own {
                 ui.add_enabled_ui(!busy, |ui| {
                     if button_with(ui, Kind::Quiet, icon::DELETE, "刪除…").clicked() {
                         self.ask_all_of(&machine.name, its);
@@ -1082,10 +1107,14 @@ impl App {
     }
 
     fn open_shell(&mut self, machine: &Machine, its: &Container) {
-        if let Err(why) = host::open_shell(&self.host.program, &machine.name, Some(its)) {
-            let text = format!("沒辦法開啟終端機：{why}");
-            let failure = Failure { text, again: Vec::new(), code: String::new() };
-            self.failures.insert(format!("{}/{}", machine.name, its.id), failure);
+        let command = format!("docker exec -it {}", its.id);
+        self.open_shell_in(&machine.name, &its.id, its.known_as(), &command);
+    }
+
+    pub fn open_shell_in(&mut self, machine: &str, id: &str, name: &str, command: &str) {
+        if let Err(why) = host::open_shell(&self.host.program, machine, Some((name, command))) {
+            let failure = Failure { text: format!("沒辦法開啟終端機：{why}"), ..Failure::default() };
+            self.failures.insert(format!("{machine}/{id}"), failure);
         }
     }
 
@@ -1097,11 +1126,14 @@ impl App {
             let back = top(
                 ui,
                 "回到容器",
-                &its.name,
+                its.known_as(),
                 |ui| look::chip(ui, &state, color),
                 |ui| {
                     self.container_menu(ui, &machine, its, false);
                     ui.add_enabled_ui(!self.is_busy(&machine.name, its), |ui| {
+                        if !its.pod.is_empty() {
+                            return;
+                        }
                         let (kind, icon, text) = match its.runs() {
                             true => (Kind::Plain, icon::STOP, "停止"),
                             false => (Kind::Main, icon::START, "啟動"),
@@ -1444,10 +1476,7 @@ impl App {
             "Canceled" => ("取消了", colors.dim),
             _ => ("失敗", colors.bad),
         };
-        let corner = tile.right_bottom() - vec2(3.0, 3.0);
-        let behind = if ui.rect_contains_pointer(rect) { colors.hover } else { colors.card };
-        ui.painter().circle_filled(corner, 7.0, behind);
-        look::dot(ui, corner, Some(color));
+        state_dot(ui, rect, tile, Some(color));
         let (begin, end) = (read_time(&build.begin), read_time(&build.end));
         let when = begin.map(|begin| format!(" · {}", ago(begin))).unwrap_or_default();
         let cached = if build.cached == 0 { String::new() } else { format!("，{} 步用快取", build.cached) };
@@ -1689,7 +1718,7 @@ impl App {
         });
     }
 
-    fn found<'a, T>(&self, all: &'a [T], name: impl Fn(&T) -> String) -> Vec<&'a T> {
+    pub fn found<'a, T>(&self, all: &'a [T], name: impl Fn(&T) -> String) -> Vec<&'a T> {
         let search = self.search.trim().to_lowercase();
         all.iter().filter(|its| search.is_empty() || name(its).to_lowercase().contains(&search)).collect()
     }
@@ -1861,7 +1890,7 @@ impl App {
 }
 
 /// What something writes. Returns whether to ask for it again.
-fn tail(ui: &mut Ui, wanted: &mut String, feed: &Feed<Tail>, id: &str) -> bool {
+pub fn tail(ui: &mut Ui, wanted: &mut String, feed: &Feed<Tail>, id: &str) -> bool {
     let tail = feed.seen.lock().expect("no thread panics");
     if let Some(why) = feed.failure().and_then(|notice| notice.say("")) {
         let again = card(ui, |ui| {

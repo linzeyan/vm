@@ -169,6 +169,10 @@ impl View {
                             dialog.set_title("選擇映像檔").add_filter("映像檔", &["tar", "tar.gz", "tgz", "gz"]);
                         dialog.add_filter("所有檔案", &["*"]).pick_file()
                     }
+                    Pick::Yaml(_) => {
+                        let dialog = dialog.set_title("選擇要套用的 YAML").add_filter("YAML", &["yaml", "yml", "json"]);
+                        dialog.add_filter("所有檔案", &["*"]).pick_file()
+                    }
                     Pick::Save { ref name, .. } => dialog.set_title("存到哪裡").set_file_name(name).save_file(),
                     Pick::FileFor { .. } => dialog.set_title("選擇要放進容器的檔案").pick_file(),
                 };

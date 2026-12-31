@@ -87,6 +87,12 @@ pub struct Machine {
     pub docker: bool,
     /// Whether names like web.localhost lead to its containers.
     pub names: bool,
+    /// Whether the server of a Kubernetes is in it.
+    pub kubernetes: bool,
+    /// The cluster that it belongs to, or nothing.
+    pub cluster: String,
+    /// Whether it is deleted together with the cluster.
+    pub made: bool,
 }
 
 /// A port of a machine that Windows reaches at localhost.
@@ -127,6 +133,9 @@ pub fn read_machines(json: &str) -> Option<Vec<Machine>> {
             ports: m["ports"].as_array().into_iter().flatten().map(read_port).collect::<Option<_>>()?,
             docker: m["docker"].as_bool()?,
             names: m["names"] == true,
+            kubernetes: m["kubernetes"].as_bool()?,
+            cluster: text("cluster")?,
+            made: m["madeForCluster"].as_bool()?,
         })
     };
     list.as_array()?.iter().map(machine).collect()
@@ -177,6 +186,8 @@ pub struct Container {
     pub networks: Vec<String>,
     /// Like web.localhost, or nothing if it seems to have no web page.
     pub address: String,
+    /// The namespace, the pod and the name there, with "/" between them, if Kubernetes made it.
+    pub pod: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -206,6 +217,10 @@ impl Container {
     pub fn runs(&self) -> bool {
         matches!(self.state.as_str(), "running" | "paused" | "restarting")
     }
+
+    pub fn known_as(&self) -> &str {
+        if self.pod.is_empty() { &self.name } else { &self.pod }
+    }
 }
 
 pub fn read_docker(json: &[u8]) -> Option<Docker> {
@@ -233,6 +248,7 @@ pub fn read_docker(json: &[u8]) -> Option<Docker> {
             volumes: words(c, "volumes")?,
             networks: words(c, "networks")?,
             address: text(c, "address")?,
+            pod: text(c, "pod")?,
         })
     };
     let image = |i: &Value| {
@@ -250,6 +266,128 @@ pub fn read_docker(json: &[u8]) -> Option<Docker> {
         images: json["images"].as_array()?.iter().map(image).collect::<Option<_>>()?,
         volumes: json["volumes"].as_array()?.iter().map(volume).collect::<Option<_>>()?,
         networks: json["networks"].as_array()?.iter().map(network).collect::<Option<_>>()?,
+    })
+}
+
+/// What Kubernetes has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Kube {
+    /// Whether it answers.
+    pub on: bool,
+    pub nodes: Vec<Node>,
+    pub workloads: Vec<Workload>,
+    pub pods: Vec<Pod>,
+    pub services: Vec<Service>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Node {
+    /// Of the machine that it is.
+    pub name: String,
+    pub ready: bool,
+    pub server: bool,
+    pub version: String,
+    pub address: String,
+    pub cpus: u32,
+    /// In MB.
+    pub memory: u32,
+}
+
+/// What keeps pods running.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Workload {
+    /// "deployment", "statefulset" or "daemonset".
+    pub kind: String,
+    pub space: String,
+    pub name: String,
+    pub ready: u32,
+    pub wanted: u32,
+    pub images: Vec<String>,
+    /// Seconds since 1970.
+    pub created: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pod {
+    pub space: String,
+    pub name: String,
+    /// As kubectl calls it.
+    pub state: String,
+    /// How many of its containers are.
+    pub ready: u32,
+    pub containers: Vec<String>,
+    pub restarts: u32,
+    pub node: String,
+    pub created: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Service {
+    pub space: String,
+    pub name: String,
+    pub kind: String,
+    pub ports: Vec<u16>,
+    /// Like web.default.k8s.localhost, or nothing if it seems to have no web page.
+    pub address: String,
+}
+
+pub fn read_kube(json: &[u8]) -> Option<Kube> {
+    let json: Value = serde_json::from_slice(json).ok()?;
+    let text = |of: &Value, name: &str| of[name].as_str().map(String::from);
+    let number = |of: &Value, name: &str| of[name].as_i64().map(|number| number.max(0) as u64);
+    let words = |of: &Value, name: &str| -> Option<Vec<String>> {
+        of[name].as_array()?.iter().map(|word| word.as_str().map(String::from)).collect()
+    };
+    let node = |n: &Value| {
+        Some(Node {
+            name: text(n, "name")?,
+            ready: n["ready"].as_bool()?,
+            server: n["server"].as_bool()?,
+            version: text(n, "version")?,
+            address: text(n, "address")?,
+            cpus: number(n, "cpus")? as u32,
+            memory: number(n, "memoryMB")? as u32,
+        })
+    };
+    let workload = |w: &Value| {
+        Some(Workload {
+            kind: text(w, "kind")?,
+            space: text(w, "namespace")?,
+            name: text(w, "name")?,
+            ready: number(w, "ready")? as u32,
+            wanted: number(w, "wanted")? as u32,
+            images: words(w, "images")?,
+            created: number(w, "created")?,
+        })
+    };
+    let pod = |p: &Value| {
+        Some(Pod {
+            space: text(p, "namespace")?,
+            name: text(p, "name")?,
+            state: text(p, "state")?,
+            ready: number(p, "ready")? as u32,
+            containers: words(p, "containers")?,
+            restarts: number(p, "restarts")? as u32,
+            node: text(p, "node")?,
+            created: number(p, "created")?,
+        })
+    };
+    let service = |s: &Value| {
+        let ports = s["ports"].as_array()?.iter().map(|port| u16::try_from(port.as_u64()?).ok());
+        Some(Service {
+            space: text(s, "namespace")?,
+            name: text(s, "name")?,
+            kind: text(s, "type")?,
+            ports: ports.collect::<Option<_>>()?,
+            address: text(s, "address")?,
+        })
+    };
+    Some(Kube {
+        on: json["on"].as_bool()?,
+        nodes: json["nodes"].as_array()?.iter().map(node).collect::<Option<_>>()?,
+        workloads: json["workloads"].as_array()?.iter().map(workload).collect::<Option<_>>()?,
+        pods: json["pods"].as_array()?.iter().map(pod).collect::<Option<_>>()?,
+        services: json["services"].as_array()?.iter().map(service).collect::<Option<_>>()?,
     })
 }
 
@@ -376,7 +514,7 @@ pub struct Notice {
     event: String,
     pub code: String,
     pub percent: Option<u64>,
-    text: String,
+    pub text: String,
 }
 
 impl Notice {
@@ -413,6 +551,7 @@ impl Notice {
             ("downloading", "qemu") => "正在下載 QEMU…".into(),
             ("downloading", "vm") => "正在下載新版…".into(),
             ("downloading", "docker") => "正在下載 Docker…".into(),
+            ("downloading", "k3s") => "正在下載 Kubernetes…".into(),
             ("downloading", system) => format!("正在下載 {}…", system_name(system)),
             ("starting", _) => "正在開機…".into(),
             ("hangs", _) => "開機卡住了，正在重新開機…".into(),
@@ -421,6 +560,8 @@ impl Notice {
             ("waiting", _) => "別的 vm 指令正在用這台，等它做完…".into(),
             ("init", _) => "正在執行初始化腳本…".into(),
             ("docker", _) => "正在安裝 Docker…".into(),
+            ("kubernetes", _) => "正在安裝 Kubernetes…".into(),
+            ("creating", _) => format!("正在建立 {}…", first.strip_prefix("creating ").unwrap_or(first)),
             ("pulling", image) => format!("正在下載 {image}…"),
             ("warning" | "begin", _) => first.into(),
             ("error", "memory") => "Windows 剩下的記憶體不夠。先關掉一些程式，或把這台的記憶體調小。".into(),
@@ -434,6 +575,8 @@ impl Notice {
             ("error", "download") => format!("下載 Linux 失敗：{first}"),
             ("error", "init") => "初始化腳本失敗。虛擬機還在，看過記錄、改好腳本後可以重跑。".into(),
             ("error", "docker") => "Docker 沒有設定好。看過記錄後可以再試一次。".into(),
+            ("error", "kubernetes") => "Kubernetes 沒有設定好。看過記錄後可以再試一次。".into(),
+            ("error", "cluster") => "叢集的主要節點在這台。要刪除整個叢集，請到「Kubernetes」。".into(),
             ("error", "interrupted") => "還沒開好就被關掉了。".into(),
             ("error", "still on") => "等了很久還沒關機，可以改用「強制關機」。".into(),
             ("error", "lost") => "連線斷了，它可能已經關機。".into(),
@@ -484,6 +627,10 @@ pub enum Work {
     Updates(bool),
     /// Switch Docker on or off.
     Docker(bool),
+    Kubernetes(bool),
+    Cluster(Cluster),
+    /// What to do with the cluster of this name: start, stop or rm.
+    OfCluster(String, &'static str),
     Pull(String),
     /// A new container.
     Run(ToRun),
@@ -521,6 +668,18 @@ pub struct New {
     pub script: String,
 }
 
+/// A cluster that is not there yet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cluster {
+    pub name: String,
+    pub nodes: u32,
+    /// Those that are there already.
+    pub machines: Vec<String>,
+    /// Of the machines that are made for it.
+    pub system: &'static str,
+    pub size: Size,
+}
+
 impl Work {
     fn args(&self, machine: &str) -> Vec<String> {
         let words = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<_>>();
@@ -547,6 +706,16 @@ impl Work {
             Self::Update => words(&["update"]),
             Self::Updates(on) => words(&["update", if *on { "on" } else { "off" }]),
             Self::Docker(on) => words(&["docker", machine, if *on { "on" } else { "off" }]),
+            Self::Kubernetes(on) => words(&["kubernetes", machine, if *on { "on" } else { "off" }]),
+            Self::Cluster(its) => {
+                let mut args = words(&["cluster", &its.name, "new", "--nodes", &its.nodes.to_string()]);
+                args.extend(["--os".into(), its.system.into()]);
+                args.extend(its.size.args());
+                args.extend(its.machines.clone());
+                args
+            }
+            Self::OfCluster(name, "rm") => words(&["cluster", name, "rm", "--yes"]),
+            Self::OfCluster(name, what) => words(&["cluster", name, what]),
             Self::Pull(image) => words(&["docker", machine, "pull", image]),
             Self::Run(container) => words(&["run", machine, "sh", "-c", &container.command()]),
             Self::Order(order) => words(&["run", machine]).into_iter().chain(order.args.clone()).collect(),
@@ -569,6 +738,12 @@ impl Work {
             Self::Updates(_) => "正在儲存…",
             Self::Docker(true) => "正在啟用 Docker…",
             Self::Docker(false) => "正在停用 Docker…",
+            Self::Kubernetes(true) => "正在啟用 Kubernetes…",
+            Self::Kubernetes(false) => "正在停用 Kubernetes…",
+            Self::Cluster(_) => "正在建立叢集…",
+            Self::OfCluster(_, "start") => "正在開機…",
+            Self::OfCluster(_, "stop") => "正在關機…",
+            Self::OfCluster(..) => "正在刪除…",
             Self::Pull(image) => return format!("正在下載 {image}…"),
             Self::Run(container) => return format!("正在啟動 {}…", container.known_as()),
             Self::Order(order) => return order.begin.clone(),
@@ -587,7 +762,21 @@ impl Work {
 
     /// Whether this needs QEMU.
     pub fn runs(&self) -> bool {
-        matches!(self, Self::New(_) | Self::Start | Self::Init(_) | Self::Docker(_))
+        matches!(
+            self,
+            Self::New(_)
+                | Self::Start
+                | Self::Init(_)
+                | Self::Docker(_)
+                | Self::Kubernetes(_)
+                | Self::Cluster(_)
+                | Self::OfCluster(..)
+        )
+    }
+
+    /// Whether vm.exe finishes it without this window, and it takes long enough to say so.
+    pub fn goes_on_alone(&self) -> bool {
+        matches!(self, Self::New(_) | Self::Docker(true) | Self::Kubernetes(true) | Self::Cluster(_))
     }
 }
 
@@ -702,6 +891,16 @@ impl Host {
 
     pub fn watch_docker(&self, machine: &str) -> Feed<Option<Arc<Docker>>> {
         self.feed(&["docker", machine, "watch"], u64::MAX, |seen, line| *seen = read_docker(line).map(Arc::new))
+    }
+
+    pub fn watch_kube(&self, machine: &str) -> Feed<Option<Arc<Kube>>> {
+        self.feed(&["kubernetes", machine, "watch"], u64::MAX, |seen, line| *seen = read_kube(line).map(Arc::new))
+    }
+
+    pub fn follow_pod(&self, machine: &str, pod: &Pod) -> Feed<Tail> {
+        let args = ["kubernetes", machine, "logs", &pod.space, &pod.name].into_iter();
+        let args = args.chain(pod.containers.iter().map(String::as_str));
+        self.feed(&args.collect::<Vec<_>>(), 64 << 10, Tail::add)
     }
 
     pub fn follow_logs(&self, machine: &str, containers: &[String]) -> Feed<Tail> {
@@ -849,16 +1048,16 @@ pub fn open_as_text(file: &Path) {
     let _ = quiet(Path::new("notepad.exe")).arg(file).spawn();
 }
 
-/// Opens a console with a shell in the machine, or in a container of it. The console stays when that fails, to show why.
-pub fn open_shell(program: &Path, machine: &str, container: Option<&Container>) -> std::io::Result<()> {
+/// Opens a console with a shell in the machine, or in what it has of that name, where `command` runs others.
+/// The console stays when that fails, to show why.
+pub fn open_shell(program: &Path, machine: &str, inside: Option<(&str, &str)>) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let (title, command) = match container {
-            Some(its) => (
-                &*its.name,
-                format!(" docker exec -it {} sh -c \"command -v bash >/dev/null && exec bash; exec sh\"", its.id),
-            ),
+        let (title, command) = match inside {
+            Some((name, command)) => {
+                (name, format!(" {command} sh -c \"command -v bash >/dev/null && exec bash; exec sh\""))
+            }
             None => (machine, String::new()),
         };
         let line = format!("/c \"title {title} & \"{}\" shell {machine}{command} || pause\"", program.display());
@@ -867,7 +1066,7 @@ pub fn open_shell(program: &Path, machine: &str, container: Option<&Container>) 
         command.spawn()?;
     }
     #[cfg(not(windows))]
-    let _ = (program, machine, container);
+    let _ = (program, machine, inside);
     Ok(())
 }
 

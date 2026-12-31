@@ -110,6 +110,9 @@ pub mod icon {
     pub const BUILD: &str = "\u{e90f}";
     pub const FILE: &str = "\u{e8a5}";
     pub const INSIDE: &str = "\u{f12b}";
+    pub const KUBERNETES: &str = "\u{f22c}";
+    pub const MACHINE: &str = "\u{e977}";
+    pub const LESS: &str = "\u{e738}";
 }
 
 pub fn bold() -> FontFamily {
