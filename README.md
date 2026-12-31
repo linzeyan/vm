@@ -189,7 +189,7 @@ stderr 每行一個物件：`event`、`text`（英文說明）。`downloading` �
 
 ## 開發
 
-需要 [mise](https://mise.jdx.dev/)，Go 和 golangci-lint 由它安裝。`test`、`e2e`、`check`、`dist` 會用到 Windows，只能在 WSL 裡跑，另外需要 Python 3。其他的在 Mac 也能跑。
+需要 [mise](https://mise.jdx.dev/)，Go 和 golangci-lint 由它安裝。`test`、`e2e`、`check`、`dist` 會用到 Windows，要在 WSL 或 `vm` 的 VM 裡跑，另外需要 Python 3。其他的在 Mac 也能跑。
 
 ```
 make setup           安裝工具和 push 前的檢查

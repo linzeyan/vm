@@ -16,6 +16,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import isolated
 import watch
 
 SOURCE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -23,7 +24,7 @@ WIN_TEMP, LOCAL = subprocess.run(["/mnt/c/Windows/System32/cmd.exe", "/c", "echo
                                  text=True, cwd="/mnt/c", stdin=subprocess.DEVNULL).stdout.split()
 WINDOWS_HOME = f"{WIN_TEMP}\\vm-vscode"
 HOME = subprocess.run(["wslpath", WINDOWS_HOME], capture_output=True, text=True, check=True).stdout.strip()
-ENV = os.environ | {"USERPROFILE": HOME, "WSLENV": "USERPROFILE/p"}
+ENV = isolated.environment(HOME, WINDOWS_HOME)
 QEMU = open(f"{SOURCE}/qemu.sha256").read().split()[1]
 VSCODE = f"{LOCAL}\\Programs\\Microsoft VS Code"
 USER = "tester"

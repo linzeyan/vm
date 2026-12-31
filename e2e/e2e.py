@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drives the real vm.exe from WSL: creates a machine, uses it, deletes it.
+"""Drives the real vm.exe from WSL or from a machine: creates a machine, uses it, deletes it.
 
 Usage: e2e/e2e.py build/vm.exe           everything, on a new machine that is deleted at the end
        e2e/e2e.py build/vm.exe drive_c   only these functions, on a machine that is kept for the next time
@@ -26,6 +26,7 @@ import threading
 import time
 import zipfile
 
+import isolated
 import watch
 
 WIN_TEMP = subprocess.run(["/mnt/c/Windows/System32/cmd.exe", "/c", "echo %TEMP%"], capture_output=True, text=True,
@@ -36,8 +37,8 @@ EXE = f"{HOME}/vm-e2e.exe"  # a name of its own, so that tasks() does not find t
 VM = "e2e"
 USER = "tester"
 DATA = f"{HOME}/.local/share/vm"
-ENV = os.environ | {"USERPROFILE": HOME, "WSLENV": "USERPROFILE/p"}
 WINDOWS_HOME = f"{WIN_TEMP}\\vm-e2e"
+ENV = isolated.environment(HOME, WINDOWS_HOME)
 LINUX_HOME = "/mnt/c" + WINDOWS_HOME[2:].replace("\\", "/")
 SOURCE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QEMU = open(f"{SOURCE}/qemu.sha256").read().split()[1]

@@ -1,4 +1,4 @@
-# vm: Ubuntu machines on Windows from one exe. Build, lint and package in WSL or on a Mac, test in WSL.
+# vm: Ubuntu machines on Windows from one exe. Build, lint and package in WSL or on a Mac, test in WSL or in a machine.
 #
 #   make setup    install tools and the pre-push hook
 #   make test     unit tests, run on Windows

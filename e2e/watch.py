@@ -3,7 +3,7 @@
 
 Usage: e2e/watch.py LOG COMMAND...    runs the command, fails if it fails or if there was a jump
        e2e/watch.py LOG               goes on until it is stopped
-The tests in this folder and VDITerm's `make drive WHAT=machines` do it by themselves. Runs in WSL.
+The tests in this folder and VDITerm's `make drive WHAT=machines` do it by themselves. Runs in WSL or in a machine.
 """
 import hashlib
 import os
