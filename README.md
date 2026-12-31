@@ -2,7 +2,10 @@
 
 一個 `vm.exe`，在 Windows 上建立和使用 Linux 虛擬機。不用安裝、不用管理員權限。給 x64 的 Windows 用，在 ARM 的 Windows 上要[換一份 QEMU](#qemu)。
 
-從[最新的發行版](https://github.com/linzeyan/vm/releases/latest)下載 `vm-<版本>-windows-amd64.zip`，解開就能用。第一次用時會問 [QEMU](#qemu) 要從哪裡來。
+從[最新的發行版](https://github.com/linzeyan/vm/releases/latest)下載 `vm-<版本>-windows-amd64.zip`，解開就能用。裡面有兩個程式：
+
+- `vm.exe`：在命令列用，下面的〈用法〉。第一次用時會問 [QEMU](#qemu) 要從哪裡來。
+- `vm-gui.exe`：點兩下就打開的[視窗](#視窗)，做的事一樣，不用記指令。它要和 `vm.exe` 放在同一個資料夾。
 
 ## 用法
 
@@ -38,6 +41,16 @@ vm version
 - Windows 的 `V:` 就是 VM 的硬碟，`V:\home\<使用者名稱>` 是家目錄。第二台用 `W:`，以此類推，`vm ls` 看得到。
 - 指令只有一個參數時照原樣交給 shell，可以用 `|`、`$HOME`；有多個參數時，每個參數都當成純文字。
 
+## 視窗
+
+`vm-gui.exe` 不需要 GPU，也不用另外裝東西。左邊是所有的 VM，選一台會看到：
+
+- **總覽**：CPU、記憶體、硬碟的用量，開啟終端機、檔案、VS Code 的按鈕，還有 Windows 連得到的連接埠。
+- **記錄**：初始化腳本、開機、背景程式和 QEMU 的輸出。
+- **設定**：調整規格、執行初始化腳本、刪除。
+
+視窗開著時，用 `vm` 指令做的改變也會馬上出現在裡面。關掉視窗，VM 和正在做的事都會繼續。
+
 ## 系統
 
 | `--os` | 系統 | 下載 | 裝套件的指令 |
@@ -72,7 +85,7 @@ vm qemu qemu-11.2.0-1-windows-amd64.zip     用從發行版下載的檔案
 
 ## 更新
 
-`vm.exe` 會自己更新：有 VM 開著時，開機 1 分鐘後檢查一次，之後每天一次。下載的檔案會核對 SHA-256。開著的 VM 不受影響，下一個指令開始用新版。放在不能寫入的資料夾時不會更新，原因寫在 `helper.log`。
+`vm.exe` 會自己更新，旁邊有 `vm-gui.exe` 的話也一起換：有 VM 開著時，開機 1 分鐘後檢查一次，之後每天一次。下載的檔案會核對 SHA-256。開著的 VM 不受影響，下一個指令開始用新版。放在不能寫入的資料夾時不會更新，原因寫在 `helper.log`。
 
 ## 從 Windows 用 VM 的檔案
 
@@ -155,6 +168,10 @@ wslpath -w .                                轉換路徑，-u 是反方向
 
 `vm --json ls` 是陣列，每台一個物件：`name`、`system`（`--os` 的值）、`state`（`stopped`、`running`、`waiting for disk space`）、`cpus`、`memoryMB`、`usedGB`、`diskGB`、`drive`（沒掛上就是空字串）、`resized`（CPU 或記憶體改了，下次開機才生效）、`init`（初始化腳本：`running`、`unfinished`、`done`，沒有腳本就是空字串）。
 
+另外還有：`user`、`script`（初始化腳本在 Windows 的路徑，沒有就是空字串）、`folder`（放這台所有檔案的資料夾）。
+
+`vm --json watch` 一直執行：先印一行，內容和 `ls` 一樣，之後有任何改變就再印一行，直到它的 stdin 關閉。開著的 VM 多了 `load`（所有 CPU 合起來用了百分之幾，0 就不寫）、`heldMB`（目前佔用 Windows 多少記憶體），每台多了 `ports`（格式和 `port` 一樣）。要持續知道狀態時用這個，不要一直執行 `ls`：每執行一次，開著的 QEMU 會多佔 4 個 handle，到關機才還。
+
 `vm --json port NAME` 也是陣列：`windows`、`machine`、`problem`（空字串代表能用）、`added`（使用者自己加的，可以移除；其他的會跟著 VM 裡的程式出現和消失）。
 
 `vm --json version` 是 `{"version":"0.1.0","updates":true}`，`updates` 是自動更新有沒有開著。
@@ -189,19 +206,20 @@ stderr 每行一個物件：`event`、`text`（英文說明）。`downloading` �
 
 ## 開發
 
-需要 [mise](https://mise.jdx.dev/)，Go 和 golangci-lint 由它安裝。`test`、`e2e`、`check`、`dist` 會用到 Windows，要在 WSL 或 `vm` 的 VM 裡跑，另外需要 Python 3。其他的在 Mac 也能跑。
+需要 [mise](https://mise.jdx.dev/)，Go、Rust、zig 和 golangci-lint 由它安裝。`test`、`e2e`、`check`、`dist` 會用到 Windows，要在 WSL 或 `vm` 的 VM 裡跑，另外需要 Python 3。其他的在 Mac 也能跑。
 
 ```
 make setup           安裝工具和 push 前的檢查
 make build           編出 build/vm.exe
+make gui             編出 build/vm-gui.exe，原始碼在 gui/
 make lint            格式和靜態檢查
-make test            單元測試（在 Windows 上跑）
+make test            單元測試（vm.exe 的在 Windows 上跑）
 make e2e             真的建立、使用、刪除一台 VM，約 12 分鐘，要有 2 GB 可用的記憶體
 python3 e2e/e2e.py build/vm.exe debian     同上，換成別的系統，約 5 分鐘
 python3 e2e/vscode.py build/vm.exe debian  VS Code 用 Remote - SSH 打開 VM 裡的資料夾，約 4 分鐘；不寫系統就測全部
 python3 e2e/watch.py LOG 指令    跑這個指令的時候，順便記錄每個 QEMU 的 handle，突然變多就失敗。上面的測試都會自己開
 make check           lint + test + e2e
-make dist            把 vm.exe 和 QEMU 放到 Windows 的 Downloads\vm\
+make dist            把 vm.exe、vm-gui.exe 和 QEMU 放到 Windows 的 Downloads\vm\
 make package         發行版的檔案，放在 build/package/
 ```
 

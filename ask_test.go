@@ -127,12 +127,17 @@ func (p *terminalProgram) exitCode() uint32 {
 // window waits for a dialog with this at the start of its title.
 func (d hiddenDesktop) window(title string) windows.HWND {
 	d.t.Helper()
+	return d.windowOf("#32770", title)
+}
+
+func (d hiddenDesktop) windowOf(class, title string) windows.HWND {
+	d.t.Helper()
 	var seen []string
 	var found windows.HWND
 	look := windows.NewCallback(func(w windows.HWND, _ uintptr) uintptr {
 		c, text := classOf(w), textOf(w)
 		seen = append(seen, c+" "+text)
-		if windows.IsWindowVisible(w) && c == "#32770" && strings.HasPrefix(text, title) {
+		if windows.IsWindowVisible(w) && c == class && strings.HasPrefix(text, title) {
 			found = w
 		}
 		return 1

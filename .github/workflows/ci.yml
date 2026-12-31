@@ -11,6 +11,7 @@ on:
       - qemu.sha256
       - setup.sh
       - icon_windows_amd64.syso
+      - gui/**
       - Makefile
       - .github/workflows/ci.yml
   pull_request:
@@ -28,16 +29,22 @@ jobs:
   linux:
     name: test the Linux parts, build for Windows
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
-          install_args: go
+          install_args: go zig aqua:rust-cross/cargo-zigbuild
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: gui
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: make unit
+      - run: cd gui && cargo test --locked
       - run: make package
+      - run: cp build/vm-gui.exe build/unit/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unit

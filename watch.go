@@ -85,7 +85,7 @@ func (w *watcher) look() ([]byte, error) {
 	}
 	for name, q := range w.qemus {
 		if !there[name] {
-			windows.CloseHandle(q.process)
+			q.close()
 			delete(w.qemus, name)
 		}
 	}
@@ -98,7 +98,7 @@ func (w *watcher) find(m *Machine) *qemuSeen {
 		if state, err := windows.WaitForSingleObject(q.process, 0); err == nil && state == uint32(windows.WAIT_TIMEOUT) {
 			return q
 		}
-		windows.CloseHandle(q.process)
+		q.close()
 		delete(w.qemus, m.Name)
 	}
 	process, err := m.openQEMU()
@@ -151,6 +151,8 @@ func cpuTime(process windows.Handle) (time.Duration, error) {
 	ticks := func(t windows.Filetime) int64 { return int64(t.HighDateTime)<<32 | int64(t.LowDateTime) }
 	return time.Duration(ticks(kernel)+ticks(user)) * 100, nil
 }
+
+func (q *qemuSeen) close() { windows.CloseHandle(q.process) }
 
 func (q *qemuSeen) describe(m *Machine, s *status) {
 	s.State, s.Drive = "running", m.drive()

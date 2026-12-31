@@ -387,10 +387,10 @@ impl Host {
 
     fn ask(&self, args: &[String], hear: impl Fn(Notice)) -> Result<(), Notice> {
         let child = self.command(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
-        let mut child =
-            child.map_err(|why| Notice::error(format!("無法執行 {}：{why}", self.program.display())))?;
+        let mut child = child.map_err(|why| Notice::error(format!("無法執行 {}：{why}", self.program.display())))?;
         let mut failure = None;
-        for line in child.stderr.take().into_iter().flat_map(|from| BufReader::new(from).lines()).map_while(Result::ok) {
+        for line in child.stderr.take().into_iter().flat_map(|from| BufReader::new(from).lines()).map_while(Result::ok)
+        {
             match Notice::read(&line) {
                 notice if notice.failed() => failure = Some(notice),
                 notice => hear(notice),

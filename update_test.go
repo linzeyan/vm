@@ -17,8 +17,9 @@ func (s *site) publish(t *testing.T, version, program string) (url string) {
 	url = "/download/v" + version + "/vm-" + version + "-windows-amd64.zip"
 	s.Lock()
 	defer s.Unlock()
-	s.files["/latest/download/latest.txt"] = []byte(version + "\n" + sumOf([]byte(program)) + "  vm.exe\n")
-	s.files[url] = zipOf(t, map[string]string{"vm.exe": program, "LICENSE": "GPL"})
+	window := "window of " + program
+	s.files["/latest/download/latest.txt"] = []byte(version + "\n" + sumOf([]byte(program)) + "  vm.exe\n" + sumOf([]byte(window)) + "  vm-gui.exe\n")
+	s.files[url] = zipOf(t, map[string]string{"vm.exe": program, "vm-gui.exe": window, "LICENSE": "GPL"})
 	return url
 }
 
@@ -127,6 +128,52 @@ func TestFailedUpdateChangesNothing(t *testing.T) {
 	fails("no network", "refused")
 }
 
+// A new window with an old vm.exe cannot work, but it is only like that until the next try, which an old vm.exe makes.
+func TestTheWindowIsReplacedWithTheProgram(t *testing.T) {
+	server := newSite(t)
+	url := server.publish(t, "0.2.0", "new")
+	dir := t.TempDir()
+	exe, window := filepath.Join(dir, "vm.exe"), filepath.Join(dir, windowProgram)
+	for _, path := range []string{exe, window} {
+		if err := os.WriteFile(path, []byte("old"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	is := func(what, wantProgram, wantWindow string) {
+		t.Helper()
+		program, _ := os.ReadFile(exe)
+		content, _ := os.ReadFile(window)
+		if string(program) != wantProgram || string(content) != wantWindow || len(names(t, dir)) != 2 {
+			t.Errorf("%s: vm.exe is %q, its window %q, the folder has %v", what, program, content, names(t, dir))
+		}
+	}
+	good := server.files[url]
+	server.files[url] = zipOf(t, map[string]string{"vm.exe": "new", windowProgram: "another"})
+	if _, err := install(exe, "0.1.0"); err == nil || !strings.Contains(err.Error(), "SHA-256 of "+windowProgram) {
+		t.Error(err)
+	}
+	is("a damaged window", "old", "old")
+
+	server.files[url] = good
+	release, err := lockFile(window, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := install(exe, "0.1.0"); err == nil {
+		t.Error("it replaced a file that another program holds")
+	}
+	release()
+	is("a window that cannot be replaced", "old", "old")
+
+	if _, err := install(exe, "0.1.0"); err != nil {
+		t.Error(err)
+	}
+	for _, path := range []string{exe, window} {
+		removeReplaced(path)
+	}
+	is("an update", "new", "window of new")
+}
+
 // vmProgram is a vm.exe in a folder of its own. It uses the releases and the QEMU of this test.
 func vmProgram(t *testing.T) string {
 	t.Helper()
@@ -211,5 +258,30 @@ func TestUpdatesCanBeOff(t *testing.T) {
 	}
 	if err := updateCommand([]string{"maybe"}); !errors.Is(err, errUsage) {
 		t.Error(err)
+	}
+}
+
+// A window that is closed takes its end of the pipe along, but what it asked for goes on.
+func TestItGoesOnWithoutTheProgramThatAsked(t *testing.T) {
+	useTempHome(t)
+	server := newSite(t)
+	server.publish(t, "9.0.0", "new")
+	exe := vmProgram(t)
+	cmd := exec.Command(exe, "--json", "update")
+	notices, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.Lock()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	notices.Close()
+	server.Unlock()
+	if err := cmd.Wait(); err != nil {
+		t.Error(err)
+	}
+	if b, _ := os.ReadFile(exe); string(b) != "new" {
+		t.Errorf("vm.exe has %d bytes", len(b))
 	}
 }

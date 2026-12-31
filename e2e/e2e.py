@@ -676,6 +676,90 @@ def programs():
         check(f"--json {' '.join(args)}", code == (2 if expected == "usage" else 1) and [(n["event"], n.get("code")) for n in seen] == [("error", expected)], (code, out, seen))
 
 
+class Watch:
+    """vm --json watch, which vm-gui.exe listens to."""
+
+    def __init__(self):
+        self.lines, self.now = 0, {}
+        self.process = subprocess.Popen([EXE, "--json", "watch"], env=ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def listen(self):
+        for line in self.process.stdout:
+            self.now = {m["name"]: m for m in json.loads(line)}
+            self.lines += 1
+
+    def sees(self, right, name=VM, seconds=20):
+        """Waits until this is right about a machine."""
+        end = time.time() + seconds
+        while time.time() < end:
+            if name in self.now and right(self.now[name]):
+                return True
+            time.sleep(0.1)
+        return False
+
+
+def watched():
+    """What vm-gui.exe shows, and two machines that want the same ports."""
+    def serve(name, port, text):
+        vm("shell", name, f"mkdir -p ~/at{port}; echo {text} > ~/at{port}/index.html; "
+           f"sudo setsid python3 -m http.server {port} --directory ~/at{port} >/dev/null 2>&1 </dev/null &")
+
+    def get(port):
+        return run(["/mnt/c/Windows/System32/curl.exe", "-sS", "--max-time", "5", f"http://localhost:{port}/"]).stdout.decode().strip()
+
+    def answers(port, text):
+        end = time.time() + 10
+        while time.time() < end and get(port) != text:
+            time.sleep(0.2)
+        return get(port) == text
+
+    def port_of(machine, port):
+        return next((p for p in machine["ports"] if p["windows"] == port), {})
+
+    def its_handles():
+        return int(powershell(f"(Get-Process -Id {read(f'{DATA}/machines/{VM}/pid')}).HandleCount"))
+
+    other = "other"
+    w = Watch()
+    check("watch shows a machine that is on", w.sees(lambda m: m["state"] == "running" and m["heldMB"] > 200 and re.fullmatch("[A-Z]:", m["drive"])), w.now)
+    handles = its_handles()
+    vm("shell", VM, "timeout 12 sh -c 'while :; do :; done' >/dev/null 2>&1 </dev/null &")
+    check("one busy CPU of two is half of the load", w.sees(lambda m: 42 <= m.get("load", 0) <= 65), w.now)
+    check("and then it is idle again", w.sees(lambda m: m.get("load", 0) <= 10, seconds=40), w.now)
+    vm("set", VM, "--cpu", "1")
+    check("watch tells that the CPUs change with the next start", w.sees(lambda m: m["resized"] and m["cpus"] == 1), w.now)
+    vm("set", VM, "--cpu", "2")
+    check("or that they do not", w.sees(lambda m: not m["resized"]), w.now)
+    grown = its_handles() - handles
+    check(f"QEMU does not pay for it ({grown} handles, {w.lines} lines)", grown < 20)
+
+    code, _, err = vm("new", other, "--user", USER, "--mem", "1024M", timeout=600)
+    check("watch shows a new machine", code == 0 and w.sees(lambda m: m["state"] == "running", other), (err, w.now))
+    for name in (VM, other):
+        serve(name, 22, name)
+        serve(name, 18200, name)
+        w.sees(lambda m: port_of(m, 18200), name)
+    check("the first machine has the port", get(18200) == VM and not port_of(w.now[VM], 18200)["problem"], w.now)
+    check("the second one is told so", "in use" in port_of(w.now[other], 18200)["problem"], w.now)
+    vm("port", other, "28200:18200")
+    check("and gets it at another number", answers(28200, other) and w.sees(lambda m: port_of(m, 28200).get("added"), other), w.now)
+    check("port 22 of both stays in the machines", not any(port_of(w.now[name], 22) for name in (VM, other)), w.now)
+    vm("port", VM, "2201:22")
+    vm("port", other, "2202:22")
+    check("until the user gives them numbers", answers(2201, VM) and answers(2202, other), w.now)
+    vm("port", VM, "2201", "--remove")
+    vm("shell", VM, "sudo pkill -f http.server")
+    check("the second machine gets the port when the first one leaves it", answers(18200, other) and w.sees(lambda m: not port_of(m, 18200)["problem"], other), w.now)
+
+    vm("rm", other, "--yes")
+    vm("stop", VM)
+    check("watch shows that a machine is off, and that one is gone", w.sees(lambda m: m["state"] == "stopped" and "heldMB" not in m) and other not in w.now, w.now)
+    w.process.stdin.close()
+    check("watch ends with the program that asked", w.process.wait(timeout=10) == 0)
+    vm("start", VM)
+
+
 def updates():
     """A machine that is on, while there is a newer release. The releases are on this computer."""
     asked, files = [], {}
@@ -1023,6 +1107,7 @@ def main():
     check("the shell's exit code comes back", t.code() == 5)
 
     ports()
+    watched()
     memory()
     disk_full()
     starts_at_once()
