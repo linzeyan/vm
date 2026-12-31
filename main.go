@@ -23,7 +23,8 @@ const usage = `vm runs Linux machines on Windows.
                            create a machine and start it; without a NAME it is called like its system,
                            which is ubuntu, ubuntu26, debian, fedora, arch, alpine, rocky, alma or opensuse
                            SCRIPT is a bash script that sets it up, CMD runs after that
-  vm init NAME SCRIPT      run such a script again, or on another machine
+  vm init NAME [SCRIPT] [-- CMD...]
+                           run the script of the machine again, or another one, which it then remembers
   vm ls                    list the machines
   vm shell NAME [CMD...]   open a shell, or run one command; starts the machine if needed
   vm run NAME CMD...       run a command only if the machine is on
@@ -167,24 +168,38 @@ func run(args []string) (int, error) {
 			if script, err = readInitScript(path); err != nil {
 				return 1, err
 			}
+			m.InitScript = script.path
 		}
 		if err := m.create(); err != nil {
 			return 1, err
 		}
 		return startAndInit(m, script, command)
 	case "init":
-		if len(args) != 2 {
+		if len(args) == 0 {
 			return 2, errUsage
-		}
-		script, err := readInitScript(args[1])
-		if err != nil {
-			return 1, err
 		}
 		m, err := openMachine(args[0])
 		if err != nil {
 			return 1, err
 		}
-		return startAndInit(m, script, nil)
+		path, args := m.InitScript, args[1:]
+		if len(args) > 0 && args[0] != "--" {
+			path, args = args[0], args[1:]
+		}
+		if len(args) > 0 {
+			if args[0] != "--" {
+				return 2, errUsage
+			}
+			args = args[1:]
+		}
+		if path == "" {
+			return 1, fmt.Errorf("%s has no init script yet, choose one: vm init %s SCRIPT", m.Name, m.Name)
+		}
+		script, err := readInitScript(path)
+		if err != nil {
+			return 1, err
+		}
+		return startAndInit(m, script, args)
 	}
 
 	args, force := takeFlag(args, "--force", command == "stop")
@@ -202,6 +217,7 @@ func run(args []string) (int, error) {
 		if err != nil {
 			return 1, err
 		}
+		m.remindOfInit()
 		return 0, client.Close()
 	case "helper":
 		return 0, m.help()
@@ -235,11 +251,21 @@ func enter(m *Machine, command []string) (int, error) {
 		return 1, err
 	}
 	defer client.Close()
+	if len(command) == 0 {
+		m.remindOfInit()
+	}
 	return m.shell(client, commandLine(command), os.Stdin, os.Stdout)
 }
 
 // startAndInit starts the machine and runs the script in it, if there is one, and then the command.
 func startAndInit(m *Machine, script *initScript, command []string) (int, error) {
+	endInit := func() {}
+	if script != nil {
+		var err error
+		if endInit, err = m.beginInit(script.path); err != nil {
+			return 1, err
+		}
+	}
 	client, err := m.start()
 	if err != nil {
 		return 1, err
@@ -256,6 +282,8 @@ func startAndInit(m *Machine, script *initScript, command []string) (int, error)
 		if err := m.runInit(client, script, input, output); err != nil {
 			return 1, err
 		}
+		endInit()
+		tell("done", "the init script is done")
 	}
 	if len(command) > 0 {
 		return m.shell(client, commandLine(command), os.Stdin, os.Stdout)
@@ -303,10 +331,11 @@ type status struct {
 	DiskGB   int     `json:"diskGB"`
 	Drive    string  `json:"drive"`
 	Resized  bool    `json:"resized"` // it has the new CPUs or memory only when it starts again
+	Init     string  `json:"init"`
 }
 
 func (m *Machine) status() status {
-	s := status{Name: m.Name, System: m.System, State: "stopped", CPUs: m.CPUs, MemoryMB: m.MemoryMB, UsedGB: m.diskUsedGB(), DiskGB: m.DiskGB}
+	s := status{Name: m.Name, System: m.System, State: "stopped", CPUs: m.CPUs, MemoryMB: m.MemoryMB, UsedGB: m.diskUsedGB(), DiskGB: m.DiskGB, Init: m.initState()}
 	if m.running() {
 		s.State, s.Drive, s.Resized = "running", m.drive(), m.resized()
 		if m.diskFull() {
@@ -331,6 +360,9 @@ func list() error {
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
 	fmt.Fprintln(w, "NAME\tSYSTEM\tSTATE\tCPU\tMEMORY\tDISK\tDRIVE")
 	for _, s := range all {
+		if s.Init == "running" || s.Init == "unfinished" {
+			s.State += ", init " + s.Init
+		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%d MB\t%.1f of %d GB\t%s\n", s.Name, s.System, s.State, s.CPUs, s.MemoryMB, s.UsedGB, s.DiskGB, s.Drive)
 	}
 	return w.Flush()

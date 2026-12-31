@@ -18,7 +18,8 @@ vm run dev "ls | wc"     同上，但沒開機就不執行，也不會去開它
 vm ls                    列出所有 VM
 vm new dev --init a.sh   建立後執行 a.sh 來設定環境，見下面的「初始化腳本」
 vm new dev --cpu 4 --mem 4G --disk 40G     建立時就指定規格，可以只寫其中一項
-vm init dev a.sh         再跑一次，或在別台 VM 上跑
+vm init dev              再跑一次初始化腳本，不用再寫是哪一個
+vm init dev b.sh         改跑別的腳本，之後就記得這一個
 vm start dev
 vm stop dev              正常關機；--force 直接斷電
 vm set dev --cpu 4 --mem 4G --disk 40G     調整規格，可以只寫其中一項
@@ -121,7 +122,7 @@ sudo chsh -s /usr/bin/zsh "$USER"
 ```
 
 - 腳本在 C 槽時，會在它所在的資料夾執行，可以直接用旁邊的檔案。
-- 腳本失敗時 VM 會留著，輸出存在 `init.log`。修好後用 `vm init` 重跑，所以腳本最好寫成可以重複執行。
+- 腳本失敗，或是跑到一半視窗關了、電腦斷電，VM 都會留著，輸出存在 `init.log`。`vm ls` 會顯示 `init unfinished`，用 `vm init dev` 從頭重跑（上一次的如果還在 VM 裡跑，會先等它結束），所以腳本最好寫成可以重複執行。開機時不會自己重跑。
 
 ## 在 VM 裡執行 Windows 程式
 
@@ -151,7 +152,7 @@ wslpath -w .                                轉換路徑，-u 是反方向
 
 指令最前面加 `--json`，例如 `vm --json ls`。`ls` 和 `port` 在 stdout 輸出 JSON；stderr 每一行是一個 JSON 物件，回報進度和錯誤。[VDITerm](https://github.com/linzeyan/VDITerm) 的虛擬機功能就是這樣用的。
 
-`vm --json ls` 是陣列，每台一個物件：`name`、`system`（`--os` 的值）、`state`（`stopped`、`running`、`waiting for disk space`）、`cpus`、`memoryMB`、`usedGB`、`diskGB`、`drive`（沒掛上就是空字串）、`resized`（CPU 或記憶體改了，下次開機才生效）。
+`vm --json ls` 是陣列，每台一個物件：`name`、`system`（`--os` 的值）、`state`（`stopped`、`running`、`waiting for disk space`）、`cpus`、`memoryMB`、`usedGB`、`diskGB`、`drive`（沒掛上就是空字串）、`resized`（CPU 或記憶體改了，下次開機才生效）、`init`（初始化腳本：`running`、`unfinished`、`done`，沒有腳本就是空字串）。
 
 `vm --json port NAME` 也是陣列：`windows`、`machine`、`problem`（空字串代表能用）、`added`（使用者自己加的，可以移除；其他的會跟著 VM 裡的程式出現和消失）。
 
@@ -164,7 +165,7 @@ stderr 每行一個物件：`event`、`text`（英文說明）。`downloading` �
 | `event` | 意思 |
 |---|---|
 | `downloading`、`starting`、`hangs`、`init`、`compacting`、`waiting` | 正在做什麼。`waiting` 是在等別的 vm 指令 |
-| `ready`、`done`、`resized`、`off` | 做完了，或補充說明 |
+| `ready`、`done`、`resized`、`off`、`unfinished` | 做完了，或補充說明。`unfinished` 是初始化腳本還沒做完 |
 | `warning` | 有一部分不能用，但會繼續 |
 | `error` | 失敗，是最後一行 |
 

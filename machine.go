@@ -34,6 +34,9 @@ type Machine struct {
 	Drive    string `json:"drive"`
 
 	Ports map[int]int `json:"ports,omitzero"` // Windows to machine, only what the user added
+
+	InitScript string `json:"initScript,omitempty"`
+	InitDone   bool   `json:"initDone,omitzero"`
 }
 
 const settingsFile = "vm.json"

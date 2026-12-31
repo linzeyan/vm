@@ -530,6 +530,45 @@ func TestInitScriptLineEnds(t *testing.T) {
 	}
 }
 
+// A script that failed, or was cut off with its window or with the power, must be easy to run again. While it still
+// runs, a second one would get in its way.
+func TestInitScriptIsUnfinishedUntilItReachedItsEnd(t *testing.T) {
+	useTempHome(t)
+	m := &Machine{Name: "dev"}
+	if err := os.MkdirAll(m.path(""), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.save(); err != nil {
+		t.Fatal(err)
+	}
+	want := func(state string) {
+		t.Helper()
+		saved, err := openMachine("dev")
+		if err != nil || saved.initState() != state {
+			t.Errorf("got %q instead of %q: %+v, %v", saved.initState(), state, saved, err)
+		}
+	}
+	want("")
+	const script = `C:\a b\init.sh`
+	end, err := m.beginInit(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want("running")
+	if _, err := m.beginInit(script); err == nil {
+		t.Error("it runs twice at the same time")
+	}
+	end()
+	want("unfinished")
+	if err := m.saveInit(script, true); err != nil {
+		t.Fatal(err)
+	}
+	want("done")
+	if saved, _ := openMachine("dev"); saved.InitScript != script {
+		t.Errorf("remembered %q", saved.InitScript)
+	}
+}
+
 func TestSizes(t *testing.T) {
 	for in, want := range map[string]int{"4G": 4096, "4gb": 4096, "1536M": 1536, "512mb": 512} {
 		if got, err := megabytes(in); err != nil || got != want {

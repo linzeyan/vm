@@ -746,7 +746,7 @@ def new_for_a_program():
     code, out, seen = notices("new", "--cpu", "1", "--mem", "1G", "--disk", "10G", "--init", f"{WINDOWS_HOME}\\init\\ubuntu.sh",
                               "--", "sh", "-c", "cat; cat ~/kept; nproc; lsblk -bdno SIZE /dev/vda; echo $(id -un) $(hostname); exit 4", stdin=b"typed\n")
     check("new with sizes, an init script and a command, but without names", (code, out.split("\n")) == (4, ["setting up", "oops", "typed", "kept", "1", str(10 << 30), "dev ubuntu"]), (code, out, seen))
-    check("and says how far it is", [n["event"] for n in seen if n["event"] != "downloading"] == ["starting", "ready", "init"], seen)
+    check("and says how far it is", [n["event"] for n in seen if n["event"] != "downloading"] == ["starting", "ready", "init", "done"], seen)
     check("errors of the init script are in its log", "oops" in read(f"{DATA}/machines/ubuntu/init.log"))
     check("--json rm", notices("rm", "ubuntu", "--yes")[0] == 0 and "\nubuntu " not in vm("ls")[1], vm("ls"))
 
@@ -771,9 +771,10 @@ def system(name):
     write(f"{HOME}/shared/from-windows", "hello")
     write(f"{HOME}/init/system.sh", "echo $BASH_VERSION > ~/bash\n")
     t = time.time()
-    code, _, seen = notices("new", "--os", name, "--user", USER, "--init", f"{WINDOWS_HOME}\\init\\system.sh", timeout=600)
+    code, out, seen = notices("new", "--os", name, "--user", USER, "--init", f"{WINDOWS_HOME}\\init\\system.sh", timeout=600)
+    check("the init script does not wait for another one", out == "", out)
     seen = [n for n in seen if n["event"] != "downloading"]
-    check(f"new --os {name} ({time.time() - t:.0f} s)", code == 0 and [n["event"] for n in seen] == ["starting", "ready", "init", "done"], seen)
+    check(f"new --os {name} ({time.time() - t:.0f} s)", code == 0 and [n["event"] for n in seen] == ["starting", "ready", "init", "done", "done"], seen)
     if code:
         print(read(f"{DATA}/machines/{name}/serial.log")[-3000:], read(f"{DATA}/machines/{name}/helper.log")[-1000:])
         vm("rm", name, "--yes")
@@ -882,9 +883,29 @@ def main():
     part = vm("shell", VM, "cat ~/part")
     check("the init script ran next to its own files", "setting up" in out and part[1] == "sibling", (out, part))
     check("its output is kept", "setting up" in read(f"{DATA}/machines/{VM}/init.log"))
+    check("ls says that it has not finished", "running, init unfinished" in vm("ls")[1], vm("ls"))
+    err = vm("start", VM)[2]
+    check("and so does start", f"vm init {VM}" in err, err)
     write(f"{HOME}/init/init.sh", read(f"{HOME}/init/init.sh").replace("exit ${1:-3}", "exit 0"))
-    code, _, err = vm("init", VM, f"{WINDOWS_HOME}\\init\\init.sh")
-    check("vm init runs it again", code == 0 and vm("shell", VM, "cat ~/runs")[1] == "run\nrun", err)
+    code, _, err = vm("init", VM)
+    check("vm init knows the script and runs it again", code == 0 and vm("shell", VM, "cat ~/runs")[1] == "run\nrun", err)
+    check("then it has finished", "init" not in vm("ls")[1] and '"init":"done"' in vm("--json", "ls")[1], vm("--json", "ls"))
+    write(f"{HOME}/init/other.sh", "echo other > ~/other\n")
+    out = vm("init", VM, f"{WINDOWS_HOME}\\init\\other.sh", "--", "cat", f"/home/{USER}/other")
+    check("vm init takes another script, and a command for after it", out[:2] == (0, "other"), out)
+    write(f"{HOME}/init/quiet.sh", "echo start >> ~/quiet\nsleep 15\necho end >> ~/quiet\n")
+    helper = tasks("vm-e2e.exe")
+    cut = subprocess.Popen([EXE, "init", VM, f"{WINDOWS_HOME}\\init\\quiet.sh"], env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    vm("shell", VM, "until [ -e ~/quiet ]; do sleep 0.1; done")
+    check("ls says that a script is running", "running, init running" in vm("ls")[1], vm("ls"))
+    code, _, err = vm("init", VM)
+    check("a script does not run twice at once", code == 1 and "running already" in err, err)
+    for pid in set(tasks("vm-e2e.exe")) - set(helper):
+        kill(pid)
+    cut.wait()
+    check("a script that was cut off has not finished", "init unfinished" in vm("ls")[1], vm("ls"))
+    code, out, err = vm("init", VM)
+    check("running it again waits for what is left of it", code == 0 and "waiting for it" in out and vm("shell", VM, "cat ~/quiet")[1] == "start\nend\nstart\nend", (out, err))
     check(f"new ({time.time() - t:.0f} s)", code == 0, err)
     if code:
         return
