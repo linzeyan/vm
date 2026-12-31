@@ -40,7 +40,8 @@ const usage = `vm runs Linux machines on Windows.
   vm update [on|off]       install a newer version now, or change whether that happens by itself
   vm version
 
-  vm --json COMMAND...     for programs: ls, port, qemu and version print JSON, and every line on stderr is a JSON object
+  vm --json COMMAND...     for programs: ls, port, qemu and version print JSON, and every line on stderr is a JSON object;
+                           there is also: vm --json watch
 `
 
 var errUsage = problemf("usage", "usage")
@@ -90,6 +91,11 @@ func run(args []string) (int, error) {
 			return 2, errUsage
 		}
 		return 0, list()
+	case "watch":
+		if len(args) != 0 || !asJSON {
+			return 2, errUsage
+		}
+		return 0, watch()
 	case "version":
 		if len(args) != 0 {
 			return 2, errUsage
@@ -340,10 +346,26 @@ type status struct {
 	Drive    string  `json:"drive"`
 	Resized  bool    `json:"resized"` // it has the new CPUs or memory only when it starts again
 	Init     string  `json:"init"`
+
+	User   string `json:"user"`
+	Script string `json:"script"`
+	Folder string `json:"folder"`
+	Load   int    `json:"load,omitzero"` // of all its CPUs together, in percent, only from watch
+	HeldMB int    `json:"heldMB,omitzero"`
+
+	Ports []forwarding `json:"ports,omitzero"`
+}
+
+// outside is what can be told without QEMU.
+func (m *Machine) outside() status {
+	return status{
+		Name: m.Name, System: m.System, State: "stopped", CPUs: m.CPUs, MemoryMB: m.MemoryMB, UsedGB: m.diskUsedGB(), DiskGB: m.DiskGB,
+		Init: m.initState(), User: m.User, Script: m.InitScript, Folder: m.path(""),
+	}
 }
 
 func (m *Machine) status() status {
-	s := status{Name: m.Name, System: m.System, State: "stopped", CPUs: m.CPUs, MemoryMB: m.MemoryMB, UsedGB: m.diskUsedGB(), DiskGB: m.DiskGB, Init: m.initState()}
+	s := m.outside()
 	if m.running() {
 		s.State, s.Drive, s.Resized = "running", m.drive(), m.resized()
 		if m.diskFull() {

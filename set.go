@@ -96,19 +96,27 @@ func (m *Machine) sizeFlags(args []string, leastDiskGB int, script *string) (*fl
 
 // resized tells whether the machine is on with other CPUs or memory than it will have the next time.
 func (m *Machine) resized() bool {
-	var cpus []struct{}
+	cpus, memoryMB, err := m.startedWith()
+	return err == nil && (cpus != m.CPUs || memoryMB != m.MemoryMB)
+}
+
+// startedWith asks QEMU how many CPUs and how much memory it gives the machine.
+func (m *Machine) startedWith() (cpus, memoryMB int, err error) {
+	var all []struct{}
 	var memory struct {
 		Bytes int `json:"base-memory"`
 	}
 	answer, err := m.qmp("query-cpus-fast", nil)
-	if err != nil || json.Unmarshal(answer, &cpus) != nil {
-		return false
+	if err == nil {
+		err = json.Unmarshal(answer, &all)
 	}
-	answer, err = m.qmp("query-memory-size-summary", nil)
-	if err != nil || json.Unmarshal(answer, &memory) != nil {
-		return false
+	if err != nil {
+		return 0, 0, err
 	}
-	return len(cpus) != m.CPUs || memory.Bytes>>20 != m.MemoryMB
+	if answer, err = m.qmp("query-memory-size-summary", nil); err == nil {
+		err = json.Unmarshal(answer, &memory)
+	}
+	return len(all), memory.Bytes >> 20, err
 }
 
 func megabytes(size string) (int, error) {

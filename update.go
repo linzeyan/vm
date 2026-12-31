@@ -58,6 +58,7 @@ func update(look bool) (string, error) {
 	}
 	defer unlock()
 	removeReplaced(exe)
+	removeReplaced(filepath.Join(filepath.Dir(exe), windowProgram))
 	if !look {
 		return "", nil
 	}
@@ -78,18 +79,18 @@ func versionOf(exe string) (string, error) {
 }
 
 func install(exe, installed string) (string, error) {
-	newest, sum, err := newestRelease()
+	newest, sums, err := newestRelease()
 	if err != nil || slices.Compare(versionNumbers(newest), versionNumbers(installed)) <= 0 {
 		return "", err
 	}
-	f, err := os.CreateTemp(filepath.Dir(exe), filepath.Base(exe)+".*.new")
-	if err != nil {
+	// The window goes first. If that fails, this program stays old, and the next time both are tried again.
+	files := []newFile{{exe, "vm.exe"}}
+	if window := windowOf(exe); window != "" && sums[windowProgram] != "" {
+		files = []newFile{{window, windowProgram}, files[0]}
+	}
+	if err := canCreateIn(filepath.Dir(exe)); err != nil {
 		return "", err
 	}
-	part := f.Name()
-	f.Close()
-	defer os.Remove(part)
-
 	b, err := fetch("vm", "vm "+newest, fmt.Sprintf("%s/download/v%s/vm-%s-windows-amd64.zip", releases, newest, newest))
 	if err != nil {
 		return "", err
@@ -98,45 +99,89 @@ func install(exe, installed string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("the download of vm %s is damaged: %w", newest, err)
 	}
-	program, err := fs.ReadFile(z, "vm.exe")
-	if err != nil {
-		return "", fmt.Errorf("the download of vm %s is damaged: %w", newest, err)
+	contents := make([][]byte, len(files))
+	for i, f := range files {
+		if contents[i], err = fs.ReadFile(z, f.name); err != nil {
+			return "", fmt.Errorf("the download of vm %s is damaged: %w", newest, err)
+		}
+		if got := sumOf(contents[i]); got != sums[f.name] {
+			return "", fmt.Errorf("the download of vm %s is damaged: the SHA-256 of %s is %s, not %s", newest, f.name, got, sums[f.name])
+		}
 	}
-	if got := sumOf(program); got != sum {
-		return "", fmt.Errorf("the download of vm %s is damaged: its SHA-256 is %s, not %s", newest, got, sum)
-	}
-	if err := writeToDisk(part, program); err != nil {
-		return "", err
-	}
-
-	old := strings.TrimSuffix(part, ".new") + ".old"
-	if err := retry(func() error { return os.Rename(exe, old) }); err != nil {
-		return "", err
-	}
-	if err := retry(func() error { return os.Rename(part, exe) }); err != nil {
-		return "", errors.Join(err, os.Rename(old, exe))
+	for i, f := range files {
+		if err := replace(f.path, contents[i]); err != nil {
+			return "", err
+		}
 	}
 	return newest, nil
 }
 
-// newestRelease returns the version of the newest release and the SHA-256 of its vm.exe.
-func newestRelease() (newest, sum string, err error) {
+// newFile is a file on this computer, and what it is called in a release.
+type newFile struct{ path, name string }
+
+const windowProgram = "vm-gui.exe"
+
+// windowOf returns the program with the window if it is next to this one, or "".
+func windowOf(exe string) string {
+	path := filepath.Join(filepath.Dir(exe), windowProgram)
+	if _, err := os.Stat(path); err != nil {
+		return ""
+	}
+	return path
+}
+
+func canCreateIn(dir string) error {
+	f, err := os.CreateTemp(dir, "vm.exe.*.new")
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Close(), os.Remove(f.Name()))
+}
+
+// replace gives a program new content, also while it runs.
+func replace(exe string, content []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(exe), filepath.Base(exe)+".*.new")
+	if err != nil {
+		return err
+	}
+	part := f.Name()
+	f.Close()
+	defer os.Remove(part)
+	if err := writeToDisk(part, content); err != nil {
+		return err
+	}
+	old := strings.TrimSuffix(part, ".new") + ".old"
+	if err := retry(func() error { return os.Rename(exe, old) }); err != nil {
+		return err
+	}
+	if err := retry(func() error { return os.Rename(part, exe) }); err != nil {
+		return errors.Join(err, os.Rename(old, exe))
+	}
+	return nil
+}
+
+// newestRelease returns the version of the newest release and the SHA-256 of each program in it.
+func newestRelease() (newest string, sums map[string]string, err error) {
 	r, err := get(onlyHTTPS, releases+"/latest/download/latest.txt")
 	if err != nil {
-		return "", "", err
+		return "", nil, err
 	}
 	defer r.Body.Close()
 	b, err := io.ReadAll(r.Body)
 	if err != nil {
-		return "", "", err
+		return "", nil, err
 	}
 	lines := strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n")
+	sums = map[string]string{}
 	for _, line := range lines[1:] {
-		if sum, ok := strings.CutSuffix(line, "  vm.exe"); ok && versionNumbers(lines[0]) != nil {
-			return lines[0], sum, nil
+		if sum, name, ok := strings.Cut(line, "  "); ok {
+			sums[name] = sum
 		}
 	}
-	return "", "", errors.New("the latest.txt of the newest release is not complete")
+	if versionNumbers(lines[0]) == nil || sums["vm.exe"] == "" {
+		return "", nil, errors.New("the latest.txt of the newest release is not complete")
+	}
+	return lines[0], sums, nil
 }
 
 // versionNumbers returns nil, which is before all versions, if text is not one.

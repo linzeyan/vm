@@ -238,16 +238,10 @@ func (m *Machine) port(args []string) error {
 	}
 	if !m.running() {
 		tell("off", "%s is off", m.Name)
-		all := make([]forwarding, 0, len(m.Ports))
-		for _, p := range slices.Sorted(maps.Keys(m.Ports)) {
-			all = append(all, forwarding{Windows: p, Machine: m.Ports[p]})
-		}
-		return m.showPorts(all)
+		return m.showPorts(m.addedPorts())
 	}
 	for range 50 {
-		var all []forwarding
-		b, err := os.ReadFile(m.path(portsFile))
-		if err == nil && json.Unmarshal(b, &all) == nil {
+		if all, err := m.readPorts(); err == nil {
 			there := slices.ContainsFunc(all, func(f forwarding) bool { return f.Windows == changed && f.Machine == target })
 			if changed == 0 || there != remove {
 				return m.showPorts(all)
@@ -256,6 +250,31 @@ func (m *Machine) port(args []string) error {
 		time.Sleep(100 * time.Millisecond)
 	}
 	return fmt.Errorf("the background process of %s does not answer, see %s", m.Name, m.path("helper.log"))
+}
+
+// addedPorts are those that work when the machine is on, whatever runs in it.
+func (m *Machine) addedPorts() []forwarding {
+	all := make([]forwarding, 0, len(m.Ports))
+	for _, p := range slices.Sorted(maps.Keys(m.Ports)) {
+		all = append(all, forwarding{Windows: p, Machine: m.Ports[p]})
+	}
+	return all
+}
+
+// readPorts returns what the background process forwards at the moment.
+func (m *Machine) readPorts() ([]forwarding, error) {
+	b, err := os.ReadFile(m.path(portsFile))
+	if err != nil {
+		return nil, err
+	}
+	all := []forwarding{}
+	return all, json.Unmarshal(b, &all)
+}
+
+func (m *Machine) markAdded(all []forwarding) {
+	for i := range all {
+		_, all[i].Added = m.Ports[all[i].Windows]
+	}
 }
 
 // changePort saves one forwarding, written as WINDOWS:MACHINE, or as WINDOWS to remove it.
@@ -289,9 +308,7 @@ func (m *Machine) changePort(arg string, remove bool) (port, target int, err err
 
 func (m *Machine) showPorts(all []forwarding) error {
 	if asJSON {
-		for i := range all {
-			_, all[i].Added = m.Ports[all[i].Windows]
-		}
+		m.markAdded(all)
 		return printJSON(all)
 	}
 	if len(all) == 0 {
