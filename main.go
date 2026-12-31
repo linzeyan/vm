@@ -14,7 +14,7 @@ import (
 	"text/tabwriter"
 )
 
-var version = "0.3.2"
+var version = "0.3.3"
 
 const usage = `vm runs Linux machines on Windows.
 
