@@ -609,7 +609,7 @@ impl App {
             card(ui, |ui| {
                 let (name, about) = (
                     "關掉視窗後留在系統匣",
-                    "點圖示打開視窗，按右鍵可以開機、關機或結束。沒看到圖示時，它在工作列的「^」裡。",
+                    "點圖示打開視窗，按右鍵可以開機、關機或結束。沒看到圖示時，它在工作列的「^」裡，或要到 Windows 設定的「個人化 › 工作列」打開。",
                 );
                 row(ui, name, about, |ui| {
                     if switch(ui, self.stays, name).clicked() {
