@@ -46,7 +46,7 @@ func update(look bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(cacheDir(), 0o700); err != nil {
+	if err := private(cacheDir(), true); err != nil {
 		return "", err
 	}
 	unlock, err := lockFile(filepath.Join(cacheDir(), "update.lock"), 0)
@@ -121,7 +121,7 @@ func install(exe, installed string) (string, error) {
 
 // newestRelease returns the version of the newest release and the SHA-256 of its vm.exe.
 func newestRelease() (newest, sum string, err error) {
-	r, err := get(releases + "/latest/download/latest.txt")
+	r, err := get(onlyHTTPS, releases+"/latest/download/latest.txt")
 	if err != nil {
 		return "", "", err
 	}

@@ -117,14 +117,9 @@ func TestFailedUpdateChangesNothing(t *testing.T) {
 	server.cut[url] = false
 
 	server.requests()
-	icacls := func(args ...string) {
-		if out, err := exec.Command("icacls.exe", append([]string{dir}, args...)...).CombinedOutput(); err != nil {
-			t.Fatalf("%v: %s", err, out)
-		}
-	}
-	icacls("/deny", "*S-1-1-0:(WD)")
+	icacls(t, dir, "/deny", everyone+":(WD)")
 	fails("a folder we cannot write to", "denied")
-	icacls("/remove:d", "*S-1-1-0")
+	icacls(t, dir, "/remove:d", everyone)
 	if asked := server.requests(); !slices.Equal(asked, []string{list}) {
 		t.Errorf("downloads what it cannot write: %v", asked)
 	}

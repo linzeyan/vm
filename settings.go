@@ -20,6 +20,13 @@ type settings struct {
 func settingsPath() string { return filepath.Join(configDir(), "settings.json") }
 
 func loadSettings() (settings, error) {
+	if err := private(configDir(), false); err != nil {
+		return settings{}, err
+	}
+	return readSettings()
+}
+
+func readSettings() (settings, error) {
 	b, err := os.ReadFile(settingsPath())
 	if errors.Is(err, fs.ErrNotExist) {
 		return settings{}, nil
@@ -35,15 +42,19 @@ func loadSettings() (settings, error) {
 }
 
 func changeSettings(change func(*settings)) error {
-	if err := os.MkdirAll(configDir(), 0o700); err != nil {
+	if err := private(configDir(), true); err != nil {
 		return err
 	}
+	return editSettings(change)
+}
+
+func editSettings(change func(*settings)) error {
 	unlock, err := lockFile(settingsPath()+".lock", 10*time.Second)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	s, err := loadSettings()
+	s, err := readSettings()
 	if err != nil {
 		return err
 	}

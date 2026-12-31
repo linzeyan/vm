@@ -64,6 +64,9 @@ func findQEMU() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := private(dataDir(), false); err != nil {
+		return "", err
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return "", err
@@ -202,7 +205,7 @@ func sumOf(b []byte) string {
 
 // unpackQEMU unpacks what read returns, unless another vm command has done that while we waited for it.
 func unpackQEMU(read func() ([]byte, error)) (string, error) {
-	if err := os.MkdirAll(dataDir(), 0o700); err != nil {
+	if err := private(dataDir(), true); err != nil {
 		return "", err
 	}
 	unlock, err := lockFile(filepath.Join(dataDir(), qemuLock), 30*time.Minute)
@@ -234,9 +237,9 @@ func unpackQEMU(read func() ([]byte, error)) (string, error) {
 
 const qemuLock = "qemu.lock"
 
-var ownQEMU = regexp.MustCompile(`^qemu-[0-9a-f]{8}(\.part)?$`)
+var ownQEMU = regexp.MustCompile(`^qemu-[0-9a-f]{8}(\.part|\.[0-9]+\.old)?$`)
 
-// removeOldQEMU removes what other versions of this program unpacked, except what a machine is running with.
+// removeOldQEMU removes what other versions of this program unpacked and what was put away, except what a machine is running with.
 func removeOldQEMU(used string) {
 	unlock, err := lockFile(filepath.Join(dataDir(), qemuLock), 0)
 	if err != nil {

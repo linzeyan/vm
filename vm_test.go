@@ -37,7 +37,7 @@ func useTempHome(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("XDG_DATA_HOME", t.TempDir()) // A socket cannot have a long path.
 	t.Setenv("XDG_CACHE_HOME", "")
-	if err := os.MkdirAll(dataDir(), 0o700); err != nil {
+	if err := private(dataDir(), true); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -222,6 +222,48 @@ func TestPublishedSums(t *testing.T) {
 		if got != want || (err == nil) != (want != "") {
 			t.Errorf("%q: got %q, %v", list, got, err)
 		}
+	}
+}
+
+// Whoever sits between could give any file, and a checksum that fits it.
+func TestChecksumsComeOnlyOverHTTPS(t *testing.T) {
+	useTempHome(t)
+	newSite(t)
+	files := map[string]string{
+		"/linux.img":                  "image",
+		"/sums":                       sumOf([]byte("image")) + "  linux.img\n",
+		"/latest/download/latest.txt": "9.0.0\n" + sumOf([]byte("new")) + "  vm.exe\n",
+	}
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(files[r.URL.Path])) }))
+	defer mirror.Close()
+	moved := map[string]bool{"/linux.img": true, "/sums": true, "/latest/download/latest.txt": true}
+	publisher := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if moved[r.URL.Path] {
+			http.Redirect(w, r, mirror.URL+r.URL.Path, http.StatusFound)
+			return
+		}
+		w.Write([]byte(files[r.URL.Path]))
+	}))
+	defer publisher.Close()
+	before := http.DefaultTransport
+	defer func() { http.DefaultTransport = before }()
+	http.DefaultTransport = publisher.Client().Transport
+
+	linux := system{name: "linux", image: publisher.URL + "/linux.img", sums: publisher.URL + "/sums"}
+	if _, err := linux.download(); err == nil || !strings.Contains(err.Error(), "not https") {
+		t.Errorf("the checksum of an image: %v", err)
+	}
+	releases = publisher.URL
+	if newest, _, err := newestRelease(); err == nil || !strings.Contains(err.Error(), "not https") {
+		t.Errorf("the newest version: %q, %v", newest, err)
+	}
+	clear(moved)
+	moved["/linux.img"] = true
+	if _, err := linux.download(); err != nil {
+		t.Error("the image has a checksum, it may come from a mirror:", err)
+	}
+	if newest, _, err := newestRelease(); err != nil || newest != "9.0.0" {
+		t.Errorf("got %q, %v", newest, err)
 	}
 }
 

@@ -24,6 +24,9 @@ const (
 )
 
 func TestMain(m *testing.M) {
+	if strings.EqualFold(filepath.Base(os.Args[0]), qemuImgProgram) {
+		os.Exit(0)
+	}
 	if r := os.Getenv(testReleases); r != "" {
 		releases, qemuReleases, qemuRelease = r, r, os.Getenv(testQEMU)
 		main()

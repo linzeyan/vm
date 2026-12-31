@@ -180,7 +180,7 @@ stderr 每行一個物件：`event`、`text`（英文說明）。`downloading` �
 | `.local\share\vm\` | `machines\<名稱>\` 是一台 VM：硬碟 `disk.qcow2`、設定 `vm.json`、SSH 金鑰、開機紀錄 `serial.log`、`qemu.log`、`init.log`、`helper.log`。`qemu-<編號>\` 是解開的 QEMU，所有 VM 共用；換版本後，舊的等到沒有 VM 在用才刪掉 |
 | `.cache\vm\` | 下載的系統，新增 VM 時共用。隨時可以刪，下次需要時再下載 |
 
-- 要放到別的地方（例如 D 槽），先設環境變數 `XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_CACHE_HOME`，值是上一層的完整路徑，`vm` 會在裡面建一個 `vm` 資料夾。其他用 XDG 的程式也會跟著換位置。
+- 要放到別的地方（例如 D 槽），先設環境變數 `XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_CACHE_HOME`，值是上一層的完整路徑，`vm` 會在裡面建一個 `vm` 資料夾。其他用 XDG 的程式也會跟著換位置。這個 `vm` 資料夾只有你的帳號（和系統管理員）能用；但 exFAT、FAT32 的磁碟和有些網路資料夾不能設權限，同一台電腦的其他帳號就能看到 SSH 金鑰、換掉 QEMU，這時 `vm` 每次會提醒一行，照常執行。
 - 已經有 VM 時改 `XDG_DATA_HOME`，要先關掉所有 VM，再把 `vm` 資料夾搬過去，不然會找不到它們。
 - 公司的電腦如果登出時會把使用者資料夾同步到伺服器（漫遊設定檔），請把 `XDG_DATA_HOME` 設到別的地方，不然會連硬碟檔一起同步。
 - 要完全移除：關掉所有 VM，刪掉這三個資料夾，再刪掉 `~\.ssh\config` 的 `Include` 那一行。

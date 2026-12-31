@@ -99,11 +99,11 @@ func findSystem(name string) (system, error) {
 func (s system) download() (string, error) {
 	name := path.Base(s.image)
 	path := filepath.Join(cacheDir(), name)
+	if err := private(cacheDir(), true); err != nil {
+		return "", err
+	}
 	if _, err := os.Stat(path); err == nil {
 		return path, nil
-	}
-	if err := os.MkdirAll(cacheDir(), 0o700); err != nil {
-		return "", err
 	}
 	unlock, err := lockFile(path+".lock", 30*time.Minute)
 	if err != nil {
@@ -140,7 +140,7 @@ func (s system) download() (string, error) {
 
 // publishedSum understands "SUM  NAME", "SUM *NAME", "SHA256 (NAME) = SUM" and a list that is only one SUM.
 func (s system) publishedSum() (string, error) {
-	r, err := get(s.sums)
+	r, err := get(onlyHTTPS, s.sums)
 	if err != nil {
 		return "", err
 	}
@@ -163,8 +163,19 @@ func (s system) publishedSum() (string, error) {
 	return "", fmt.Errorf("%s does not list %s", s.sums, path.Base(s.image))
 }
 
-func get(url string) (*http.Response, error) {
-	r, err := http.Get(url)
+// onlyHTTPS does not go on to http from there. It is for the files that say which others are genuine.
+var onlyHTTPS = &http.Client{CheckRedirect: func(next *http.Request, before []*http.Request) error {
+	if before[len(before)-1].URL.Scheme == "https" && next.URL.Scheme != "https" {
+		return fmt.Errorf("it leads to %s, which is not https", next.URL)
+	}
+	if len(before) >= 10 {
+		return errors.New("it leads from one address to the next without end")
+	}
+	return nil
+}}
+
+func get(client *http.Client, url string) (*http.Response, error) {
+	r, err := client.Get(url)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +188,7 @@ func get(url string) (*http.Response, error) {
 
 // download tells people what it is, and programs its code.
 func download(code, what, url string, to io.Writer) error {
-	r, err := get(url)
+	r, err := get(http.DefaultClient, url)
 	if err != nil {
 		return err
 	}

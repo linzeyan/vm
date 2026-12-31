@@ -82,6 +82,9 @@ func openMachine(name string) (*Machine, error) {
 	if err := checkName(name); err != nil {
 		return nil, err
 	}
+	if err := private(dataDir(), false); err != nil {
+		return nil, err
+	}
 	m := &Machine{Name: name}
 	err := m.load()
 	if errors.Is(err, fs.ErrNotExist) {
@@ -145,6 +148,9 @@ func (m *Machine) create() error {
 		return err
 	}
 	if _, err := needQEMU(); err != nil {
+		return err
+	}
+	if err := private(dataDir(), true); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(m.path(""), 0o700); err != nil {
