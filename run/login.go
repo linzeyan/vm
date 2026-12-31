@@ -61,6 +61,9 @@ func answer(line io.ReadWriter, login func(port string)) error {
 	}
 }
 
+// sshdOfSystemd is there where SELinux lets only systemd start an SSH server that can log somebody in.
+const sshdOfSystemd = "/run/vm-login.sock"
+
 // login connects to vm.exe, which waits at the port, and lets the SSH server of the system talk to it.
 func login(port string) error {
 	address := net.JoinHostPort(interop.Windows, port)
@@ -76,14 +79,17 @@ func login(port string) error {
 		return err
 	}
 	defer c.Close()
+	if err := os.MkdirAll("/run/sshd", 0o755); err != nil {
+		return err
+	}
+	if sshd, err := net.Dial("unix", sshdOfSystemd); err == nil {
+		return join(c.(*net.TCPConn), sshd.(*net.UnixConn))
+	}
 	socket, err := c.(*net.TCPConn).File()
 	if err != nil {
 		return err
 	}
 	defer socket.Close()
-	if err := os.MkdirAll("/run/sshd", 0o755); err != nil {
-		return err
-	}
 	sshd := exec.Command("/usr/sbin/sshd", "-i", "-f", "/etc/vm/sshd_config")
 	sshd.Stdin, sshd.Stdout, sshd.Stderr = socket, socket, os.Stderr
 	sshd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -92,4 +98,15 @@ func login(port string) error {
 	}
 	go sshd.Wait()
 	return nil
+}
+
+// join passes on what comes from either side until sshd is done.
+func join(windows *net.TCPConn, sshd *net.UnixConn) error {
+	defer sshd.Close()
+	go func() {
+		io.Copy(sshd, windows)
+		sshd.CloseWrite()
+	}()
+	_, err := io.Copy(windows, sshd)
+	return err
 }

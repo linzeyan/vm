@@ -1,6 +1,7 @@
 # Installs $0 as the service that lets vm.exe into the machine. Runs as root.
 set -e
-program=/usr/local/lib/vm-login
+program=/usr/local/sbin/vm-login
+mkdir -p /usr/local/sbin
 cp "$0" $program.part
 chmod 755 $program.part
 
@@ -20,10 +21,35 @@ if [ -e /etc/pam.d/sshd ]; then
 fi
 
 if [ -d /run/systemd/system ]; then
+  units=vm-login.service
+  if [ -e /sys/fs/selinux/enforce ]; then
+    restorecon $program.part
+    units="vm-login.socket $units"
+    cat >/etc/systemd/system/vm-login.socket <<END
+[Socket]
+ListenStream=/run/vm-login.sock
+SocketMode=0600
+Accept=yes
+MaxConnections=1000
+
+[Install]
+WantedBy=sockets.target
+END
+    cat >/etc/systemd/system/vm-login@.service <<END
+[Unit]
+Description=A login of vm.exe
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=-/usr/sbin/sshd -i -f /etc/vm/sshd_config
+StandardInput=socket
+KillMode=process
+END
+  fi
   cat >/etc/systemd/system/vm-login.service <<END
 [Unit]
 Description=Logins of vm.exe
-After=systemd-user-sessions.service
+After=systemd-user-sessions.service vm-login.socket
 StartLimitIntervalSec=0
 
 [Service]
@@ -38,7 +64,7 @@ END
   sync
   mv $program.part $program
   systemctl daemon-reload
-  systemctl --no-block enable --now vm-login
+  systemctl --no-block enable --now $units
 else
   cat >/etc/init.d/vm-login <<END
 #!/sbin/openrc-run

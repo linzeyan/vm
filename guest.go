@@ -25,7 +25,7 @@ const (
 
 // answerUs runs at every start before there is a user, and does its work the first time: the machine answers us from then
 // on, and the SSH server of the system is off.
-const answerUs = `[ -e /usr/local/lib/vm-login ] || {
+const answerUs = `[ -e /usr/local/sbin/vm-login ] || {
 	for unit in ssh.socket ssh.service sshd.service; do systemctl --no-block disable --now $unit; done
 	rc-update del sshd
 	mkdir -p /run/vm-seed

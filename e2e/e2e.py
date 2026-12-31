@@ -1026,7 +1026,7 @@ def old_machine():
         return re.search(rf"127\.0\.0\.1:28222 .*LISTENING +{read(f'{folder}/pid')}\s", out) is not None
 
     vm("shell", VM, "mkdir -p ~/.ssh; cat /etc/vm/authorized_keys > ~/.ssh/authorized_keys; sudo install -m 600 /etc/vm/host_ed25519 /etc/ssh/ssh_host_ed25519_key; "
-       "sudo systemctl enable ssh; sudo systemctl disable vm-login; sudo rm -r /etc/vm /etc/systemd/system/vm-login.service /usr/local/lib/vm-*; sync")
+       "sudo systemctl enable ssh; sudo systemctl disable vm-login; sudo rm -r /etc/vm /etc/systemd/system/vm-login.* /usr/local/lib/vm-* /usr/local/sbin/vm-login; sync")
     vm("stop", VM)
     settings, seed = json.loads(read(f"{folder}/vm.json")), read(f"{folder}/seed/user-data")
     write(f"{folder}/vm.json", json.dumps(settings | {"sshPort": 28222}))

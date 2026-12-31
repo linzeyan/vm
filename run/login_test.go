@@ -5,7 +5,10 @@ package main
 import (
 	"errors"
 	"io"
+	"net"
+	"path/filepath"
 	"testing"
+	"time"
 )
 
 // line plays what vm.exe sends, one after the other, and how each of them goes away.
@@ -40,5 +43,44 @@ func TestEveryCallIsAnswered(t *testing.T) {
 	seen := map[string]bool{<-ports: true, <-ports: true, <-ports: true}
 	if !seen["1001"] || !seen["1002"] || !seen["1003"] {
 		t.Errorf("got %v", seen)
+	}
+}
+
+// Where SELinux is on, an SSH server behind a socket of systemd is at the other end.
+func TestJoinPassesOnBothWaysUntilSSHDEnds(t *testing.T) {
+	sockets := map[string]string{"tcp": "127.0.0.1:0", "unix": filepath.Join(t.TempDir(), "sshd")}
+	near, far := map[string]net.Conn{}, map[string]net.Conn{}
+	for network, address := range sockets {
+		l, err := net.Listen(network, address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		if near[network], err = net.Dial(network, l.Addr().String()); err != nil {
+			t.Fatal(err)
+		}
+		if far[network], err = l.Accept(); err != nil {
+			t.Fatal(err)
+		}
+		far[network].SetDeadline(time.Now().Add(10 * time.Second))
+	}
+	ended := make(chan error)
+	go func() {
+		defer near["tcp"].Close()
+		ended <- join(near["tcp"].(*net.TCPConn), near["unix"].(*net.UnixConn))
+	}()
+
+	io.WriteString(far["tcp"], "from Windows")
+	far["tcp"].(*net.TCPConn).CloseWrite()
+	if got, err := io.ReadAll(far["unix"]); string(got) != "from Windows" {
+		t.Errorf("sshd got %q, %v", got, err)
+	}
+	io.WriteString(far["unix"], "from sshd")
+	far["unix"].Close()
+	if err := <-ended; err != nil {
+		t.Error(err)
+	}
+	if got, err := io.ReadAll(far["tcp"]); string(got) != "from sshd" {
+		t.Errorf("Windows got %q, %v", got, err)
 	}
 }
