@@ -500,6 +500,23 @@ def memory():
     check(f"QEMU keeps the threads for its disk while it is idle ({threads})", threads >= 64)
 
 
+def no_space():
+    """The disk in the machine is full, or almost. Windows must say so, and keep the file that it could not replace."""
+    os.makedirs(f"{HOME}/shared", exist_ok=True)
+    find_drive()
+    for left in [0, 2_000_000]:
+        vm("shell", VM, "mkdir -p ~/full; cd ~/full; rm -f *; echo precious > copied; echo precious > saved; sync; "
+           f"fallocate -l $(($(df -B1 --output=avail / | tail -1) - {left})) fill; [ {left} -gt 0 ] || cat /dev/zero > fill2")
+        out = powershell(r"""cd V:\home\tester\full; $data = New-Object byte[] 3000000; $file = "$PSScriptRoot\3mb"
+[IO.File]::WriteAllBytes($file, $data)
+foreach ($name in 'copied', 'new') { try { Copy-Item $file $name -ErrorAction Stop; "$name done" } catch { "$name $_".Trim() } }
+foreach ($name in 'saved', 'another') { try { [IO.File]::WriteAllBytes("$PWD\$name", $data); "$name done" } catch { "$name $_".Trim() } }""")
+        seen = vm("shell", VM, "cd ~/full; df -B1 --output=avail / | tail -1; rm -f fill*; md5sum *")[1]
+        kept = "".join(f"\n{hashlib.md5(b'precious' + bytes([10])).hexdigest()}  {name}" for name in ["copied", "saved"])
+        check(f"Windows says that a file does not fit in {left} bytes, and the old one stays", "done" not in out and seen == seen.split("\n")[0] + kept, (out, seen))
+    vm("shell", VM, "rm -r ~/full")
+
+
 def disk_full():
     """Windows refuses writes to the end of the disk file for a while, as when C: is full."""
     size = os.path.getsize(f"{DATA}/machines/{VM}/disk.qcow2")
@@ -841,8 +858,9 @@ def main():
     shutil.copy(f"{os.path.dirname(sys.argv[1])}/{QEMU}", HOME)
     code, out, seen = notices("qemu")
     check("the zip next to vm.exe is used", code == 0 and re.search(r"\\vm\\qemu-\w{8}$", json.loads(out)["path"]) and seen == [], (code, out, seen))
-    check("version", re.fullmatch(r"\d+\.\d+\.\d+", vm("version")[1]) and json.loads(notices("version")[1]) == {"version": vm("version")[1]}, vm("version"))
+    check("version", re.fullmatch(r"\d+\.\d+\.\d+", vm("version")[1]) and json.loads(notices("version")[1]) == {"version": vm("version")[1], "updates": True}, vm("version"))
     vm("update", "off")
+    check("a program can see that updates are off", json.loads(notices("version")[1])["updates"] is False, notices("version"))
     code, _, err = vm()
     check("vm without a machine says how to make one", code == 1 and "vm new" in err, err)
     code, _, err = vm("new", "../x")
@@ -889,6 +907,7 @@ def main():
     new_for_a_program()
     drive_c()
     drive_v()
+    no_space()
     windows_programs()
     ssh_config()
     helpers = tasks("vm-e2e.exe")

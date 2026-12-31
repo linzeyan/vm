@@ -770,9 +770,7 @@ func (fakeDisk) StatVFS(*sftp.Request) (*sftp.StatVFS, error) {
 	return &sftp.StatVFS{Frsize: 4096, Blocks: 1000, Bfree: 500, Bavail: 100}, nil
 }
 
-// Explorer shows the size of drive C when the top folder does not say that it knows its own,
-// and it does not see new files in an open folder when we do not know which one that is.
-func TestDriveTellsItsSizeAndWhatIsOpen(t *testing.T) {
+func fakeFiles(t *testing.T) *guestFiles {
 	near, far := net.Pipe()
 	files := sftp.InMemHandler()
 	files.FileCmd = fakeDisk{files.FileCmd}
@@ -781,12 +779,39 @@ func TestDriveTellsItsSizeAndWhatIsOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
+	t.Cleanup(func() { client.Close() })
 	if err := client.MkdirAll("/home/dev"); err != nil {
 		t.Fatal(err)
 	}
-	g := guestFiles{used: make(chan string, 9)}
+	g := &guestFiles{used: make(chan string, 9)}
 	g.client.Store(client)
+	return g
+}
+
+// Windows empties a file before it sends the new content, and many programs do not hear that this failed.
+func TestAFileThatMayNotFitIsRefusedAndTheOldOneStays(t *testing.T) {
+	g := fakeFiles(t)
+	f, err := g.client.Load().Create("/home/dev/old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("precious")); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	for _, method := range []string{"LOCK", "PUT"} {
+		w := httptest.NewRecorder()
+		g.handler("/secret/dev").ServeHTTP(w, httptest.NewRequest(method, "/secret/dev/home/dev/old", nil))
+		if info, err := g.client.Load().Stat("/home/dev/old"); w.Code != http.StatusInsufficientStorage || err != nil || info.Size() != 8 {
+			t.Errorf("%s: %d, %v, %v", method, w.Code, info, err)
+		}
+	}
+}
+
+// Explorer shows the size of drive C when the top folder does not say that it knows its own,
+// and it does not see new files in an open folder when we do not know which one that is.
+func TestDriveTellsItsSizeAndWhatIsOpen(t *testing.T) {
+	g := fakeFiles(t)
 	ask := func(path, depth string) (int, string) {
 		r := httptest.NewRequest("PROPFIND", path, nil)
 		r.Header.Set("Depth", depth)

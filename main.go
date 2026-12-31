@@ -94,9 +94,14 @@ func run(args []string) (int, error) {
 			return 2, errUsage
 		}
 		if asJSON {
+			s, err := loadSettings()
+			if err != nil {
+				return 1, err
+			}
 			return 0, printJSON(struct {
 				Version string `json:"version"`
-			}{version})
+				Updates bool   `json:"updates"`
+			}{version, !s.UpdatesOff})
 		}
 		fmt.Println(version)
 		return 0, nil

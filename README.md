@@ -78,6 +78,7 @@ vm qemu qemu-11.2.0-1-windows-amd64.zip     用從發行版下載的檔案
 開機後幾秒，檔案總管就會出現「VM 的名稱 (V:)」。用的是你在 VM 裡的帳號的權限，不能改的檔案會顯示成唯讀。
 
 - 超過 50 MB 的檔案讀不出來，這是 Windows 的限制。在 VM 裡用 `cp` 複製到 `/mnt/c`。
+- VM 的硬碟剩不到 50 MB 時，不能從 Windows 存檔到 `V:`，程式會說配額不足。更大的檔案放不下時，有些程式不會說沒存成功。兩種情況舊的檔案都不變。
 - 檔名有 `?`、`:` 這類 Windows 不允許的字元時，`V:` 裡看不到。
 - VM 裡改過的檔案，Windows 大約 1 秒內看得到，開著的檔案總管視窗也會自己更新。例外：Windows 剛找過、當時還不存在的檔案，最多要等 60 秒。
 - 檔案總管顯示的剩餘空間是 VM 的硬碟，不是 C 槽。VM 的硬碟檔放在 C 槽，會用到多少就長多大，所以 C 槽也要留空間。
@@ -154,7 +155,7 @@ wslpath -w .                                轉換路徑，-u 是反方向
 
 `vm --json port NAME` 也是陣列：`windows`、`machine`、`problem`（空字串代表能用）、`added`（使用者自己加的，可以移除；其他的會跟著 VM 裡的程式出現和消失）。
 
-`vm --json version` 是 `{"version":"0.1.0"}`。
+`vm --json version` 是 `{"version":"0.1.0","updates":true}`，`updates` 是自動更新有沒有開著。
 
 `vm --json qemu` 是 `{"path":"…"}`，沒有 QEMU 就是空字串，不會下載。`vm --json qemu download` 和 `vm --json qemu PATH` 做完後印出同樣的物件。
 

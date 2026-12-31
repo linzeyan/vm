@@ -75,6 +75,10 @@ func (g *guestFiles) handler(prefix string) http.Handler {
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		}
+		if (r.Method == "LOCK" || r.Method == http.MethodPut) && !g.fits(r.ContentLength, file) {
+			http.Error(w, "no space left in the machine", http.StatusInsufficientStorage)
+			return
+		}
 		switch depth := r.Header.Get("Depth"); {
 		case r.Method == http.MethodGet, r.Method == "PROPFIND" && depth == "0":
 			g.use(interop.Read, file)
@@ -125,6 +129,13 @@ func (g *guestFiles) allowed(r *http.Request, file string) error {
 		return err
 	}
 	return f.Close()
+}
+
+// fits also keeps room for what Windows writes after it opened a file, because it does not say how much that will be.
+func (g *guestFiles) fits(size int64, file string) bool {
+	const room = 50_000_000
+	disk, err := g.client.Load().StatVFS(path.Dir(file))
+	return err != nil || disk.Blocks == 0 || int64(disk.Frsize*disk.Bavail) >= max(room, size)
 }
 
 func (g *guestFiles) use(how, file string) {
