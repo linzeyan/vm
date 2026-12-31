@@ -54,6 +54,10 @@ vm version
 
 視窗開著時，用 `vm` 指令做的改變也會馬上出現在裡面。關掉視窗，VM 和正在做的事都會繼續。
 
+在左下角的「設定」打開「關掉視窗後留在系統匣」，工作列右邊就會有圖示：點它打開視窗，按右鍵可以直接開機、關機。選「結束」只關掉這個程式，不會關掉 VM。
+
+`vm-gui.exe` 一次只開一個。再執行一次，會把已經開著的視窗叫到前面。
+
 ## Docker
 
 在視窗左邊的「容器」按「啟用 Docker」，或執行 `vm docker dev on`。它會在那台 VM 裡安裝 Docker（約 110 MB），之後開機就會自己啟動。每種系統都可以：Ubuntu、Debian、Fedora、Rocky、AlmaLinux 裝 Docker 官方的套件，Arch、Alpine、openSUSE 裝系統自己的。
@@ -223,7 +227,7 @@ stderr 每行一個物件：`event`、`text`（英文說明）。`downloading` �
 
 | 資料夾 | 內容 |
 |---|---|
-| `.config\vm\` | `settings.json`：QEMU 的位置、要不要自動更新 |
+| `.config\vm\` | `settings.json`：QEMU 的位置、要不要自動更新。`window.json`：關掉視窗後要不要留在系統匣 |
 | `.local\share\vm\` | `machines\<名稱>\` 是一台 VM：硬碟 `disk.qcow2`、設定 `vm.json`、SSH 金鑰、開機紀錄 `serial.log`、`qemu.log`、`init.log`、`docker.log`、`helper.log`。`qemu-<編號>\` 是解開的 QEMU，所有 VM 共用；換版本後，舊的等到沒有 VM 在用才刪掉 |
 | `.cache\vm\` | 下載的系統，新增 VM 時共用。隨時可以刪，下次需要時再下載 |
 

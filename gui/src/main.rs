@@ -11,6 +11,8 @@ mod pages;
 #[cfg(all(test, unix))]
 mod tests;
 #[cfg(windows)]
+mod tray;
+#[cfg(windows)]
 mod window;
 
 fn main() {

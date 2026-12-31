@@ -73,7 +73,7 @@ pub fn look(ui: &Ui) -> &'static Look {
     of(ui.theme())
 }
 
-fn of(theme: Theme) -> &'static Look {
+pub fn of(theme: Theme) -> &'static Look {
     if theme == Theme::Dark { &DARK } else { &LIGHT }
 }
 

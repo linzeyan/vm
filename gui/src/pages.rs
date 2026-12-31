@@ -21,6 +21,9 @@ const QEMU: u32 = 48;
 
 pub const NO_LOG: &str = "還沒有記錄。";
 
+/// Tells a new vm-gui.exe that it takes the place of the one that is there.
+pub const INSTEAD: &str = "--instead";
+
 /// How high the graphs of the overview are.
 pub const GRAPH: f32 = 40.0;
 
@@ -602,6 +605,18 @@ impl App {
         heading(ui, "設定");
         page(ui, "settings", |ui| {
             self.news(ui, ITSELF);
+            title(ui, "視窗");
+            card(ui, |ui| {
+                let (name, about) = (
+                    "關掉視窗後留在系統匣",
+                    "點圖示打開視窗，按右鍵可以開機、關機或結束。沒看到圖示時，它在工作列的「^」裡。",
+                );
+                row(ui, name, about, |ui| {
+                    if switch(ui, self.stays, name).clicked() {
+                        self.stay(!self.stays);
+                    }
+                });
+            });
             let busy = self.jobs.contains_key(ITSELF);
             let Some(about) = self.about.clone() else {
                 let text = self.trouble.as_deref().unwrap_or("正在讀取…");
@@ -669,7 +684,7 @@ impl App {
     }
 
     fn reopen(&self, ui: &Ui) {
-        if std::env::current_exe().and_then(|own| std::process::Command::new(own).spawn()).is_ok() {
+        if std::env::current_exe().and_then(|own| std::process::Command::new(own).arg(INSTEAD).spawn()).is_ok() {
             ui.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }

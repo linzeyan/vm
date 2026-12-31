@@ -1,6 +1,7 @@
 //! vm.exe, which does the work. It is asked in threads, and the window hears of it by messages.
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -10,8 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use egui::Context;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::docker::ToRun;
 
@@ -788,18 +788,70 @@ pub enum Message {
     Done(String, Result<(), Notice>),
 }
 
+/// Has the program look at what is new, also when it has no window.
+pub struct Wake {
+    at: Mutex<Option<Instant>>,
+    tell: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Wake {
+    /// `tell` is called when the program has to look sooner than it knows.
+    pub fn new(tell: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self { at: Mutex::new(None), tell: Box::new(tell) })
+    }
+
+    pub fn after(&self, delay: Duration) {
+        let at = Instant::now() + delay.min(Duration::from_secs(3600));
+        let mut next = self.at.lock().expect("no thread panics");
+        if next.is_none_or(|next| at < next) {
+            *next = Some(at);
+            (self.tell)();
+        }
+    }
+
+    /// Whether it is time to look. That is only said once.
+    pub fn is_due(&self) -> bool {
+        self.at.lock().expect("no thread panics").take_if(|at| *at <= Instant::now()).is_some()
+    }
+
+    pub fn next(&self) -> Option<Instant> {
+        *self.at.lock().expect("no thread panics")
+    }
+}
+
+/// Where this program keeps what the user decided about it: next to the settings.json of vm.exe. `base` is XDG_CONFIG_HOME.
+pub fn settings_file(base: Option<OsString>, home: PathBuf) -> PathBuf {
+    let base = base.map(PathBuf::from).filter(|base| base.is_absolute());
+    base.unwrap_or_else(|| home.join(".config")).join("vm").join("window.json")
+}
+
 #[derive(Clone)]
 pub struct Host {
     pub program: PathBuf,
+    pub settings: PathBuf,
     pub to: Sender<Message>,
-    pub egui: Context,
+    pub wake: Arc<Wake>,
 }
 
 impl Host {
     fn tell(&self, message: Message) -> bool {
         let heard = self.to.send(message).is_ok();
-        self.egui.request_repaint();
+        self.wake.after(Duration::ZERO);
         heard
+    }
+
+    /// Whether the program stays in the taskbar when its window is closed.
+    pub fn stays(&self) -> bool {
+        let settings = fs::read(&self.settings).ok().and_then(|json| serde_json::from_slice::<Value>(&json).ok());
+        settings.is_some_and(|settings| settings["tray"] == true)
+    }
+
+    pub fn keep_stays(&self, stays: bool) -> std::io::Result<()> {
+        if let Some(folder) = self.settings.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        fs::write(part(&self.settings), json!({ "tray": stays }).to_string())?;
+        fs::rename(part(&self.settings), &self.settings)
     }
 
     fn command(&self, args: &[String]) -> Command {
@@ -943,7 +995,7 @@ impl Host {
             }
         };
         feed._input = child.stdin.take();
-        let egui = self.egui.clone();
+        let wake = self.wake.clone();
         thread::spawn(move || {
             let mut from = child.stdout.take().map(BufReader::new);
             let mut line = Vec::new();
@@ -952,13 +1004,13 @@ impl Host {
             {
                 take(&mut seen.lock().expect("no thread panics"), &line);
                 line.clear();
-                egui.request_repaint_after(Duration::from_millis(100));
+                wake.after(Duration::from_millis(100));
             }
             let mut said = String::new();
             let _ = child.stderr.take().map(|mut from| from.read_to_string(&mut said));
             let _ = child.wait();
             let _ = ended.set(said.lines().map(Notice::read).find(Notice::failed));
-            egui.request_repaint();
+            wake.after(Duration::ZERO);
         });
         feed
     }

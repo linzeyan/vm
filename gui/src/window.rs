@@ -1,29 +1,37 @@
 //! The window itself, drawn without a GPU.
 
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use egui::epaint::ClippedShape;
 use egui::{Context, ViewportCommand, ViewportId};
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use egui_winit::accesskit_winit;
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::platform::windows::IconExtWindows;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Icon, Window, WindowId};
 
-use crate::app::{App, Pick};
-use crate::host::Host;
+use crate::app::{App, Choice, Page, Pick, Tab};
+use crate::host::{self, Host, Wake};
 use crate::look;
+use crate::pages::INSTEAD;
+use crate::tray::{self, Tray};
 
 enum Event {
-    /// Draw the window again at this time.
-    Repaint(Instant),
+    /// The time to look is sooner than it was.
+    Look,
+    Chosen(Choice),
     Access(accesskit_winit::Event),
 }
 
@@ -34,10 +42,15 @@ impl From<accesskit_winit::Event> for Event {
 }
 
 struct Program {
-    egui: Context,
     proxy: EventLoopProxy<Event>,
-    repaint: Option<Instant>,
+    wake: Arc<Wake>,
+    app: App,
+    /// Tells the app which file the user chose.
+    chosen: Sender<(Pick, PathBuf)>,
+    tray: Tray,
     view: Option<View>,
+    /// Whether the user closed the window, and the program stays.
+    closed: bool,
 }
 
 struct View {
@@ -45,44 +58,84 @@ struct View {
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
     input: egui_winit::State,
     renderer: EguiSoftwareRender,
-    app: App,
     /// What the window looks like now.
     drawn: Option<(PhysicalSize<u32>, Vec<ClippedShape>)>,
 }
 
 pub fn run() {
+    let instead = std::env::args_os().nth(1).is_some_and(|word| word == INSTEAD);
+    if !instead && tray::show_other() {
+        return;
+    }
     let event_loop = EventLoop::with_user_event().build().expect("Windows gives us events");
-    let (egui, proxy) = (Context::default(), event_loop.create_proxy());
-    let fonts = std::env::var("WINDIR").unwrap_or("C:\\Windows".into()) + "\\Fonts";
-    look::set_up(&egui, &fonts);
-    let wake = proxy.clone();
-    egui.set_request_repaint_callback(move |info| {
-        let _ = wake.send_event(Event::Repaint(Instant::now() + info.delay.min(Duration::from_secs(3600))));
+    let proxy = event_loop.create_proxy();
+    let tell = proxy.clone();
+    let tray = Tray::new(move |choice| {
+        let _ = tell.send_event(Event::Chosen(choice));
     });
-    event_loop.run_app(&mut Program { egui, proxy, repaint: None, view: None }).expect("the window can be used");
+    let tell = proxy.clone();
+    let wake = Wake::new(move || {
+        let _ = tell.send_event(Event::Look);
+    });
+    let (to, from) = mpsc::channel();
+    let (chosen, picked) = mpsc::channel();
+    let program = std::env::current_exe().map(|own| own.with_file_name("vm.exe")).unwrap_or_default();
+    let home = std::env::home_dir().unwrap_or_default();
+    let settings = host::settings_file(std::env::var_os("XDG_CONFIG_HOME"), home);
+    let host = Host { program, settings, to, wake: wake.clone() };
+    let app = App::new(host, from, Box::new(|_| {}), picked);
+    let mut program = Program { proxy, wake, app, chosen, tray, view: None, closed: false };
+    event_loop.run_app(&mut program).expect("the window can be used");
+}
+
+impl Program {
+    fn open(&mut self, event_loop: &ActiveEventLoop) {
+        let mut view = View::new(event_loop, &self.proxy, &self.wake);
+        self.app.pick = picker(view.window.clone(), self.chosen.clone(), self.wake.clone());
+        view.draw(event_loop, &mut self.app);
+        view.window.set_visible(true);
+        self.view = Some(view);
+    }
+
+    /// Opens the window if it is closed, and puts it in front of the others.
+    fn show(&mut self, event_loop: &ActiveEventLoop) {
+        self.closed = false;
+        if self.view.is_none() {
+            // vm.exe may have brought a new version of this program in the meantime.
+            self.app.host.learn_about();
+            self.open(event_loop);
+        }
+        let Some(view) = &self.view else { return };
+        view.window.set_minimized(false);
+        unsafe { SetForegroundWindow(handle(&view.window)) };
+        view.window.focus_window();
+    }
 }
 
 impl ApplicationHandler<Event> for Program {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.view.is_none() {
-            let mut view = View::new(event_loop, &self.egui, &self.proxy);
-            view.draw(event_loop);
-            view.window.set_visible(true);
-            self.view = Some(view);
+            self.open(event_loop);
         }
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, event: Event) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
         match event {
-            Event::Repaint(at) => self.repaint = Some(self.repaint.map_or(at, |before| before.min(at))),
+            Event::Look => {}
+            Event::Chosen(Choice::Open) => self.show(event_loop),
+            Event::Chosen(Choice::Quit) => event_loop.exit(),
+            Event::Chosen(Choice::Do(machine, work)) => {
+                self.app.start_from_menu(machine, work);
+                self.wake.after(Duration::ZERO);
+            }
             Event::Access(event) => {
-                let Some(view) = &mut self.view else { return };
+                let Some(view) = self.view.as_mut().filter(|view| view.window.id() == event.window_id) else { return };
                 match event.window_event {
-                    accesskit_winit::WindowEvent::InitialTreeRequested => self.egui.enable_accesskit(),
+                    accesskit_winit::WindowEvent::InitialTreeRequested => view.input.egui_ctx().enable_accesskit(),
                     accesskit_winit::WindowEvent::ActionRequested(request) => {
                         view.input.on_accesskit_action_request(request);
                     }
-                    accesskit_winit::WindowEvent::AccessibilityDeactivated => self.egui.disable_accesskit(),
+                    accesskit_winit::WindowEvent::AccessibilityDeactivated => view.input.egui_ctx().disable_accesskit(),
                 }
                 view.window.request_redraw();
             }
@@ -90,25 +143,34 @@ impl ApplicationHandler<Event> for Program {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let (Some(at), Some(view)) = (self.repaint, &mut self.view) {
-            if at > Instant::now() {
-                return event_loop.set_control_flow(ControlFlow::WaitUntil(at));
-            }
-            self.repaint = None;
-            if view.window.is_minimized() == Some(true) {
-                view.app.hear();
-            } else {
-                view.window.request_redraw();
+        if std::mem::take(&mut self.closed) {
+            self.app.rest();
+            self.view = None;
+        }
+        if self.wake.is_due() {
+            match &self.view {
+                Some(view) if view.window.is_minimized() != Some(true) => view.window.request_redraw(),
+                _ => self.app.hear(),
             }
         }
-        event_loop.set_control_flow(ControlFlow::Wait);
+        if let Some(machine) = self.app.failed_from_menu.take()
+            && self.view.is_none()
+        {
+            self.app.page = Page::Machine(machine, Tab::Overview);
+            self.show(event_loop);
+        }
+        let view = self.view.as_ref().map(|view| handle(&view.window));
+        self.tray.follow(view, self.app.stays.then(|| self.app.menu()));
+        event_loop.set_control_flow(self.wake.next().map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        let Some(view) = &mut self.view else { return };
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, window: WindowId, event: WindowEvent) {
+        // Windows also tells about one that was closed.
+        let Some(view) = self.view.as_mut().filter(|view| view.window.id() == window) else { return };
         match event {
+            WindowEvent::CloseRequested if self.app.stays => self.closed = true,
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::RedrawRequested => view.draw(event_loop),
+            WindowEvent::RedrawRequested => view.draw(event_loop, &mut self.app),
             event => {
                 if view.input.on_window_event(&view.window, &event).repaint {
                     view.window.request_redraw();
@@ -116,6 +178,45 @@ impl ApplicationHandler<Event> for Program {
             }
         }
     }
+}
+
+fn handle(window: &Window) -> HWND {
+    match window.window_handle().map(|handle| handle.as_raw()) {
+        Ok(RawWindowHandle::Win32(its)) => its.hwnd.get() as HWND,
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// Asks for files with dialogs that belong to this window.
+fn picker(owner: Rc<Window>, chosen: Sender<(Pick, PathBuf)>, wake: Arc<Wake>) -> Box<dyn Fn(Pick)> {
+    Box::new(move |pick: Pick| {
+        let dialog = rfd::FileDialog::new().set_parent(&owner);
+        let (chosen, wake) = (chosen.clone(), wake.clone());
+        thread::spawn(move || {
+            let path = match pick {
+                Pick::ScriptForNew | Pick::ScriptFor(_) => {
+                    let dialog = dialog.set_title("選擇初始化腳本").add_filter("bash 腳本", &["sh"]);
+                    dialog.add_filter("所有檔案", &["*"]).pick_file()
+                }
+                Pick::QemuFolder => dialog.set_title("選擇有 QEMU 的資料夾").pick_folder(),
+                Pick::QemuZip => dialog.set_title("選擇 QEMU 的 zip").add_filter("zip", &["zip"]).pick_file(),
+                Pick::Image(_) => {
+                    let dialog = dialog.set_title("選擇映像檔").add_filter("映像檔", &["tar", "tar.gz", "tgz", "gz"]);
+                    dialog.add_filter("所有檔案", &["*"]).pick_file()
+                }
+                Pick::Yaml(_) => {
+                    let dialog = dialog.set_title("選擇要套用的 YAML").add_filter("YAML", &["yaml", "yml", "json"]);
+                    dialog.add_filter("所有檔案", &["*"]).pick_file()
+                }
+                Pick::Save { ref name, .. } => dialog.set_title("存到哪裡").set_file_name(name).save_file(),
+                Pick::FileFor { .. } => dialog.set_title("選擇要放進容器的檔案").pick_file(),
+            };
+            if let Some(path) = path {
+                let _ = chosen.send((pick, path));
+                wake.after(Duration::ZERO);
+            }
+        });
+    })
 }
 
 /// Where a window is in the middle of what the taskbar leaves free, or nothing if it is too big for that.
@@ -130,7 +231,13 @@ fn middle(event_loop: &ActiveEventLoop, window: LogicalSize<f64>) -> Option<Logi
 }
 
 impl View {
-    fn new(event_loop: &ActiveEventLoop, egui: &Context, proxy: &EventLoopProxy<Event>) -> Self {
+    fn new(event_loop: &ActiveEventLoop, proxy: &EventLoopProxy<Event>, wake: &Arc<Wake>) -> Self {
+        let egui = Context::default();
+        let fonts = std::env::var("WINDIR").unwrap_or("C:\\Windows".into()) + "\\Fonts";
+        look::set_up(&egui, &fonts);
+        let wake = wake.clone();
+        egui.set_request_repaint_callback(move |info| wake.after(info.delay));
+
         let icon = Icon::from_resource(1, None).ok();
         let size = LogicalSize::new(1080.0, 720.0);
         let place = middle(event_loop, size);
@@ -146,53 +253,17 @@ impl View {
         let context = softbuffer::Context::new(window.clone()).expect("the window can be drawn");
         let surface = softbuffer::Surface::new(&context, window.clone()).expect("the window can be drawn");
         let scale = Some(window.scale_factor() as f32);
-        let mut input = egui_winit::State::new(egui.clone(), ViewportId::ROOT, &window, scale, window.theme(), None);
+        let mut input = egui_winit::State::new(egui, ViewportId::ROOT, &window, scale, window.theme(), None);
         input.init_accesskit(event_loop, &window, proxy.clone());
-
-        let (to, from) = mpsc::channel();
-        let (chosen, picked) = mpsc::channel();
-        let program = std::env::current_exe().map(|own| own.with_file_name("vm.exe")).unwrap_or_default();
-        let (owner, wake) = (window.clone(), egui.clone());
-        let pick = move |pick: Pick| {
-            let dialog = rfd::FileDialog::new().set_parent(&owner);
-            let (chosen, wake) = (chosen.clone(), wake.clone());
-            thread::spawn(move || {
-                let path = match pick {
-                    Pick::ScriptForNew | Pick::ScriptFor(_) => {
-                        let dialog = dialog.set_title("選擇初始化腳本").add_filter("bash 腳本", &["sh"]);
-                        dialog.add_filter("所有檔案", &["*"]).pick_file()
-                    }
-                    Pick::QemuFolder => dialog.set_title("選擇有 QEMU 的資料夾").pick_folder(),
-                    Pick::QemuZip => dialog.set_title("選擇 QEMU 的 zip").add_filter("zip", &["zip"]).pick_file(),
-                    Pick::Image(_) => {
-                        let dialog =
-                            dialog.set_title("選擇映像檔").add_filter("映像檔", &["tar", "tar.gz", "tgz", "gz"]);
-                        dialog.add_filter("所有檔案", &["*"]).pick_file()
-                    }
-                    Pick::Yaml(_) => {
-                        let dialog = dialog.set_title("選擇要套用的 YAML").add_filter("YAML", &["yaml", "yml", "json"]);
-                        dialog.add_filter("所有檔案", &["*"]).pick_file()
-                    }
-                    Pick::Save { ref name, .. } => dialog.set_title("存到哪裡").set_file_name(name).save_file(),
-                    Pick::FileFor { .. } => dialog.set_title("選擇要放進容器的檔案").pick_file(),
-                };
-                if let Some(path) = path {
-                    let _ = chosen.send((pick, path));
-                    wake.request_repaint();
-                }
-            });
-        };
-        let host = Host { program, to, egui: egui.clone() };
-        let app = App::new(host, from, Box::new(pick), picked);
         let renderer = EguiSoftwareRender::new(ColorFieldOrder::Bgra).with_caching(false);
-        Self { window, surface, input, renderer, app, drawn: None }
+        Self { window, surface, input, renderer, drawn: None }
     }
 
-    fn draw(&mut self, event_loop: &ActiveEventLoop) {
+    fn draw(&mut self, event_loop: &ActiveEventLoop, app: &mut App) {
         let size = self.window.inner_size();
         let (Some(width), Some(height)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
         let egui = self.input.egui_ctx().clone();
-        let out = egui.run_ui(self.input.take_egui_input(&self.window), |ui| self.app.ui(ui));
+        let out = egui.run_ui(self.input.take_egui_input(&self.window), |ui| app.ui(ui));
         self.input.handle_platform_output(&self.window, out.platform_output);
         let commands = out.viewport_output.values().flat_map(|out| &out.commands);
         if commands.into_iter().any(|command| *command == ViewportCommand::Close) {

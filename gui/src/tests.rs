@@ -3,8 +3,9 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use egui::{Context, RawInput, Rect, Theme, ViewportId, accesskit::Role, vec2};
@@ -12,9 +13,9 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 
-use crate::app::{App, Failure, Page, Pick, Question, Shelf, Tab, View};
+use crate::app::{App, Choice, Failure, Item, Page, Pick, Question, Shelf, Tab, View};
 use crate::docker::{Sort, ToRun, read_mount, read_time, read_variable};
-use crate::host::{Host, Power, Room, SYSTEMS, Tail, Work, plain, read_machines};
+use crate::host::{Host, Power, Room, SYSTEMS, Tail, Wake, Work, plain, read_machines, settings_file};
 use crate::kube::Part;
 use crate::look;
 use crate::pages::{name_problem, read_port, user_problem};
@@ -198,9 +199,14 @@ impl Fake {
         fs::read_to_string(self.folder.join("asked")).unwrap().lines().map(String::from).collect()
     }
 
-    fn app(&self, egui: Context, picks: Option<PathBuf>) -> App {
+    fn app(&self, picks: Option<PathBuf>) -> App {
+        self.app_that_wakes(picks, Wake::new(|| {}))
+    }
+
+    fn app_that_wakes(&self, picks: Option<PathBuf>, wake: Arc<Wake>) -> App {
         let ((to, from), (chosen, picked)) = (mpsc::channel(), mpsc::channel());
-        let host = Host { program: self.folder.join("vm.exe"), to, egui };
+        let settings = settings_file(Some(self.folder.join("config").into()), PathBuf::new());
+        let host = Host { program: self.folder.join("vm.exe"), settings, to, wake };
         let pick = move |pick: Pick| picks.iter().for_each(|path| chosen.send((pick.clone(), path.clone())).unwrap());
         let mut app = App::new(host, from, Box::new(pick), picked);
         (app.cpus, app.memory, app.editor) = (12, 12 * 1024, Some("Code.exe".into()));
@@ -218,7 +224,7 @@ impl Fake {
     }
 
     fn open_soon(&self, picks: Option<PathBuf>) -> Harness<'static, App> {
-        Self::show(self.app(Context::default(), picks))
+        Self::show(self.app(picks))
     }
 
     fn show(app: App) -> Harness<'static, App> {
@@ -546,6 +552,174 @@ fn watching_ends_with_the_window() {
         assert!(begin.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn the_program_only_stays_if_the_user_wants_that() {
+    let fake = Fake::new();
+    let settings = fake.folder.join("config/vm");
+    let mut window = fake.open();
+    window.state_mut().page = Page::Settings;
+    window.run_steps(2);
+    assert!(!window.state().stays);
+    click(&mut window, "關掉視窗後留在系統匣");
+    assert!(window.state().stays && fake.app(None).stays);
+    let files = || fs::read_dir(&settings).unwrap().map(|file| file.unwrap().file_name()).collect::<Vec<_>>();
+    assert_eq!(files(), ["window.json"], "settings.json is only for vm.exe");
+    click(&mut window, "關掉視窗後留在系統匣");
+    assert!(!window.state().stays && !fake.app(None).stays);
+    for broken in ["", "{\"tray\":", "[true]", "{\"tray\":\"yes\"}"] {
+        fs::write(settings.join("window.json"), broken).unwrap();
+        assert!(!fake.app(None).stays, "{broken}");
+    }
+}
+
+#[test]
+fn a_setting_that_cannot_be_kept_is_told_and_does_not_look_kept() {
+    let fake = Fake::new();
+    fake.put("config", "a file where the folder should be");
+    let mut window = fake.open();
+    window.state_mut().page = Page::Settings;
+    window.run_steps(2);
+    click(&mut window, "關掉視窗後留在系統匣");
+    assert!(!window.state().stays);
+    window.get_by_label_contains("沒辦法儲存設定");
+}
+
+/// `folders.go` does the same with it.
+#[test]
+fn the_settings_are_where_vm_exe_has_its_own() {
+    let file = |base: Option<&str>| settings_file(base.map(Into::into), "/home/me".into());
+    assert_eq!(file(Some("/else/where")), Path::new("/else/where/vm/window.json"));
+    for ignored in [None, Some(""), Some("not/absolute")] {
+        assert_eq!(file(ignored), Path::new("/home/me/.config/vm/window.json"), "{ignored:?}");
+    }
+}
+
+#[test]
+fn machines_are_switched_at_the_icon_without_a_window() {
+    let fake = Fake::new();
+    fake.put("do", "until [ -e go ]; do sleep 0.02; done");
+    let mut app = fake.app(None);
+    let line = |text: &str, choice| Item { text: text.into(), choice };
+    let rest = [line("開啟視窗", Some(Choice::Open)), line("結束", Some(Choice::Quit))];
+    assert_eq!(app.menu(), rest, "nothing is known yet");
+
+    fake.machines(&[RUNNING, STOPPED]);
+    let hear_until = |app: &mut App, right: fn(&App) -> bool| {
+        let begin = Instant::now();
+        while !right(app) {
+            assert!(begin.elapsed() < Duration::from_secs(10), "it did not happen");
+            std::thread::sleep(Duration::from_millis(5));
+            app.hear();
+        }
+    };
+    hear_until(&mut app, |app| app.find("build").is_some());
+    let stop = Choice::Do("dev".into(), Work::Stop);
+    let start = line("build · 已關機\t開機", Some(Choice::Do("build".into(), Work::Start)));
+    let menu = [line("dev · 執行中\t關機", Some(stop)), start.clone(), line("", None)];
+    assert_eq!(app.menu(), [&menu[..], &rest].concat());
+
+    app.start("dev", Work::Stop);
+    app.start("new", Work::New(crate::app::blank()));
+    let menu = [line("dev · 正在關機", None), start, line("new · 正在建立", None), line("", None)];
+    assert_eq!(app.menu(), [&menu[..], &rest].concat(), "what is busy cannot be chosen");
+    fake.put("go", "");
+    hear_until(&mut app, |app| app.jobs.is_empty());
+    assert!(fake.asked().contains(&"stop dev".into()));
+}
+
+#[test]
+fn only_what_fails_from_the_icon_calls_for_a_window() {
+    let fake = Fake::new();
+    fake.put("do", "echo '{\"event\":\"error\",\"code\":\"memory\",\"text\":\"no memory\"}' >&2; exit 1");
+    fake.machines(&[STOPPED]);
+    let mut app = fake.app(None);
+    let fails = |app: &mut App| {
+        let begin = Instant::now();
+        while !app.jobs.is_empty() || app.failures.is_empty() {
+            assert!(begin.elapsed() < Duration::from_secs(10), "it does not fail");
+            std::thread::sleep(Duration::from_millis(5));
+            app.hear();
+        }
+        app.failed_from_menu.take()
+    };
+    app.start_from_menu("build".into(), Work::Start);
+    assert_eq!(fails(&mut app).as_deref(), Some("build"));
+    app.start("build", Work::Start);
+    assert_eq!(fails(&mut app), None, "whoever did this has a window");
+}
+
+#[test]
+fn without_a_window_only_the_machines_are_watched() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    go(&mut window, Page::Container("bbb".into()));
+    let docker = ["docker dev watch", "docker dev logs web"];
+    let ran = |count: usize| {
+        let begin = Instant::now();
+        while docker.map(|args| fake.follows(args)) != [count; 2] {
+            assert!(begin.elapsed() < Duration::from_secs(10), "{count} of each did not happen");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    ran(1);
+    let shown = Rc::new(());
+    let its = shown.clone();
+    let app = window.state_mut();
+    app.pick = Box::new(move |_| drop(its.clone()));
+
+    app.rest();
+    ran(0);
+    assert_eq!(Rc::strong_count(&shown), 1, "a window that is still used does not close");
+    fake.machines(&[&RUNNING.replace(WITH_DOCKER.0, WITH_DOCKER.1)]);
+    let begin = Instant::now();
+    while app.find("build").is_some() {
+        assert!(begin.elapsed() < Duration::from_secs(10), "nobody hears that a machine is gone");
+        std::thread::sleep(Duration::from_millis(5));
+        app.hear();
+    }
+    assert_eq!((fake.follows("watch"), fake.follows(docker[0])), (1, 0));
+
+    until(&mut window, docker_is_seen);
+    ran(1);
+    assert_eq!(window.state().page, Page::Container("bbb".into()));
+}
+
+/// egui only passes on the first news until it has drawn, and without a window nothing is drawn.
+#[test]
+fn news_wakes_the_program_also_without_a_window() {
+    let fake = Fake::new();
+    let wake = Wake::new(|| {});
+    let mut app = fake.app_that_wakes(None, wake.clone());
+    for (name, machine) in [("dev", RUNNING), ("build", STOPPED), ("dev", RUNNING)] {
+        fake.machines(&[machine]);
+        let begin = Instant::now();
+        while app.find(name).is_none() {
+            assert!(begin.elapsed() < Duration::from_secs(10), "it sleeps through the news");
+            std::thread::sleep(Duration::from_millis(5));
+            if wake.is_due() {
+                app.hear();
+            }
+        }
+    }
+}
+
+/// Windows drops messages when there are more than 10,000 in the queue.
+#[test]
+fn a_flood_of_news_wakes_the_program_once() {
+    let told = Arc::new(AtomicU32::new(0));
+    let count = told.clone();
+    let wake = Wake::new(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    wake.after(Duration::MAX);
+    assert!(!wake.is_due() && wake.next().is_some());
+    for _ in 0..20_000 {
+        wake.after(Duration::ZERO);
+    }
+    assert_eq!(told.load(Ordering::Relaxed), 2, "later, and then at once");
+    assert!(wake.is_due() && !wake.is_due() && wake.next().is_none());
 }
 
 const WITH_DOCKER: (&str, &str) = ("\"docker\":false", "\"docker\":true,\"names\":true");
@@ -1766,7 +1940,7 @@ fn the_systems_are_those_of_vm_exe() {
 fn picture(fake: &Fake, name: &str, theme: Theme, size: egui::Vec2, prepare: impl FnOnce(&mut App)) {
     let egui = Context::default();
     look::set_up(&egui, fonts());
-    let mut app = fake.app(egui.clone(), None);
+    let mut app = fake.app(None);
     let begin = Instant::now();
     while app.trouble.is_none() && (app.machines.is_none() || app.about.is_none()) {
         assert!(begin.elapsed() < Duration::from_secs(10));

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use egui::{Align, Color32, Layout, Panel, RichText, Ui, vec2};
+use egui::{Align, Color32, Layout, Panel, RichText, Theme, Ui, vec2};
 
 use crate::docker::{BUILDS, KUBERNETES, Show, Sort, ToRun};
 use crate::host::{
@@ -172,6 +172,21 @@ pub enum Question {
     },
 }
 
+/// What the user can choose at the icon in the taskbar.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Choice {
+    Do(String, Work),
+    Open,
+    Quit,
+}
+
+/// A line of the menu there. Without a choice it is only to be read, without a text it is between two groups.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub text: String,
+    pub choice: Option<Choice>,
+}
+
 /// How much of the computer a machine used, for the graphs.
 #[derive(Clone, Copy)]
 pub struct Sample {
@@ -198,6 +213,11 @@ pub struct App {
     picked: Receiver<(Pick, PathBuf)>,
     /// Asks the user for a file or folder, and tells `picked` about it.
     pub pick: Box<dyn Fn(Pick)>,
+    /// Whether the program stays in the taskbar when its window is closed.
+    pub stays: bool,
+    /// The machines that the menu of its icon has work for, and the one where that has just failed.
+    from_menu: BTreeSet<String>,
+    pub failed_from_menu: Option<String>,
     /// None until vm.exe has answered.
     pub machines: Option<Vec<Machine>>,
     /// Why there is no news from vm.exe.
@@ -277,6 +297,9 @@ impl App {
         host.watch();
         host.learn_about();
         Self {
+            stays: host.stays(),
+            from_menu: BTreeSet::new(),
+            failed_from_menu: None,
             host,
             from,
             picked,
@@ -434,8 +457,7 @@ impl App {
             self.docker = machine.clone().map(|name| (name.clone(), self.host.watch_docker(&name)));
         }
         let Some((machine, docker)) = machine.zip(self.docker()) else {
-            (self.container_logs, self.inspected, self.sizes) = (None, None, None);
-            (self.inside, self.builds, self.build_log) = (None, None, None);
+            self.forget_docker();
             return;
         };
         if self.seen.as_ref().is_none_or(|seen| !Arc::ptr_eq(seen, &docker)) {
@@ -530,6 +552,19 @@ impl App {
         }
     }
 
+    fn forget_docker(&mut self) {
+        (self.container_logs, self.inspected, self.sizes) = (None, None, None);
+        (self.inside, self.builds, self.build_log) = (None, None, None);
+    }
+
+    /// Ends what only a window needs. The next one asks for it again.
+    pub fn rest(&mut self) {
+        self.docker = None;
+        self.forget_docker();
+        (self.kube, self.pod_log, self.pod_about) = (None, None, None);
+        self.pick = Box::new(|_| {});
+    }
+
     fn remember(&mut self, docker: &Docker) {
         let now = Instant::now();
         self.used.retain(|id, _| docker.containers.iter().any(|its| its.id == *id));
@@ -581,7 +616,9 @@ impl App {
                 Some(Failure { text, again, code: notice.code, of })
             }
         };
+        let from_menu = self.from_menu.remove(&machine);
         if let Some(failure) = failure {
+            self.failed_from_menu = from_menu.then(|| machine.clone());
             self.failures.insert(machine, failure);
         }
         self.stay_on_a_page();
@@ -607,6 +644,22 @@ impl App {
         let text = all[0].begin();
         let job = Job { all, text, percent: None, since: Instant::now(), warning: None };
         self.jobs.insert(machine.into(), job);
+    }
+
+    pub fn start_from_menu(&mut self, machine: String, work: Work) {
+        self.start(&machine, work);
+        self.from_menu.insert(machine);
+    }
+
+    pub fn stay(&mut self, stays: bool) {
+        self.failures.remove(ITSELF);
+        match self.host.keep_stays(stays) {
+            Ok(()) => self.stays = stays,
+            Err(why) => {
+                let text = format!("沒辦法儲存設定：{why}");
+                self.failures.insert(ITSELF.into(), Failure { text, ..Failure::default() });
+            }
+        }
     }
 
     /// The name that a new machine gets if the user does not type one.
@@ -646,6 +699,34 @@ impl App {
             })
         };
         coming.filter_map(|(name, job)| Some((name.clone(), system(job)?))).collect()
+    }
+
+    /// The names and the systems of all machines, also of those that are being made.
+    fn listed(&self) -> Vec<(String, String)> {
+        let there = self.machines.iter().flatten().map(|machine| (machine.name.clone(), machine.system.clone()));
+        there.chain(self.coming().into_iter().map(|(name, system)| (name, system.to_string()))).collect()
+    }
+
+    /// The menu of the icon in the taskbar.
+    pub fn menu(&self) -> Vec<Item> {
+        let machine = |(name, _): (String, String)| {
+            let state = self.state(&name, look::of(Theme::Dark)).0;
+            let text = format!("{name} · {state}");
+            match self.find(&name) {
+                Some(machine) if !self.jobs.contains_key(&name) => {
+                    let (what, work) = other_power(machine);
+                    Item { text: format!("{text}\t{what}"), choice: Some(Choice::Do(name, work)) }
+                }
+                _ => Item { text, choice: None },
+            }
+        };
+        let mut menu: Vec<Item> = self.listed().into_iter().map(machine).collect();
+        if !menu.is_empty() {
+            menu.push(Item { text: String::new(), choice: None });
+        }
+        menu.push(Item { text: "開啟視窗".into(), choice: Some(Choice::Open) });
+        menu.push(Item { text: "結束".into(), choice: Some(Choice::Quit) });
+        menu
     }
 
     /// In a word or two, and the colour of its dot. Without a colour it is off.
@@ -767,10 +848,7 @@ impl App {
     }
 
     fn list(&mut self, ui: &mut Ui) {
-        let there = self.machines.iter().flatten().map(|machine| (machine.name.clone(), machine.system.clone()));
-        let coming = self.coming().into_iter().map(|(name, system)| (name, system.to_string()));
-        let all: Vec<_> = there.chain(coming).collect();
-        for (name, system) in all {
+        for (name, system) in self.listed() {
             let (state, color) = self.state(&name, look(ui));
             let open = matches!(&self.page, Page::Machine(shown, _) if *shown == name);
             let cluster = self.find(&name).map(|its| its.cluster.as_str()).filter(|cluster| !cluster.is_empty());
@@ -951,7 +1029,7 @@ impl App {
                 }
             });
         });
-        let (text, work) = if on { ("關機", Work::Stop) } else { ("開機", Work::Start) };
+        let (text, work) = other_power(machine);
         let kind = if on { Kind::Plain } else { Kind::Main };
         ui.add_enabled_ui(!busy, |ui| {
             if button_with(ui, kind, icon::POWER, text).clicked() {
@@ -973,6 +1051,11 @@ impl App {
 fn over<T>(feed: &Feed<T>) -> bool {
     const PAUSE: Duration = Duration::from_secs(3);
     feed.ended() && feed.since.elapsed() > PAUSE
+}
+
+/// What switches a machine off or on, whichever it is not.
+fn other_power(machine: &Machine) -> (&'static str, Work) {
+    if machine.power == Power::Off { ("開機", Work::Start) } else { ("關機", Work::Stop) }
 }
 
 pub const USER: &str = "dev";
