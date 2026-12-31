@@ -7,9 +7,11 @@ use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, Layout, Panel, RichText, Ui, vec2};
 
-use crate::host::{self, About, Host, ITSELF, Machine, Message, New, Notice, Power, SYSTEMS, Size, Work, system_name};
+use crate::host::{
+    self, About, Computer, Host, ITSELF, Machine, Message, New, Notice, Power, SYSTEMS, Size, Work, system_name,
+};
 use crate::look::{self, GAP, Kind, button, button_with, dim, entry, icon, icon_button, look};
-use crate::pages::Log;
+use crate::pages::{Log, gigabytes};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Page {
@@ -99,6 +101,8 @@ pub struct App {
     pub copied: Option<(String, Instant)>,
     pub cpus: u32,
     pub memory: u32,
+    pub computer: Computer,
+    looked: Option<Instant>,
 }
 
 impl App {
@@ -133,6 +137,8 @@ impl App {
             copied: None,
             cpus: host::all_cpus(),
             memory: host::all_memory(),
+            computer: Computer::default(),
+            looked: None,
         }
     }
 
@@ -311,6 +317,7 @@ impl App {
 
     pub fn ui(&mut self, ui: &mut Ui) {
         self.hear();
+        self.look_at_computer(ui);
         let colors = look(ui);
         let side = egui::Frame::new().fill(colors.side).inner_margin(egui::Margin::symmetric(10, 12));
         Panel::left("machines").exact_size(248.0).resizable(false).show_separator_line(false).frame(side).show_inside(
@@ -335,6 +342,32 @@ impl App {
         }
     }
 
+    fn look_at_computer(&mut self, ui: &Ui) {
+        const PAUSE: Duration = Duration::from_secs(2);
+        let waited = self.looked.map_or(PAUSE, |looked| looked.elapsed());
+        if waited >= PAUSE {
+            self.looked = Some(Instant::now());
+            let machine = self.machines.iter().flatten().next().map(|machine| machine.folder.clone());
+            self.computer.look(&machine.or_else(std::env::home_dir).unwrap_or_default());
+        }
+        ui.request_repaint_after(PAUSE.saturating_sub(waited).max(Duration::from_millis(100)));
+    }
+
+    /// What the machines share with everything else on Windows.
+    fn shared(&self, ui: &mut Ui) {
+        let (colors, Computer { load, memory, disk, drive, .. }) = (look(ui), &self.computer);
+        let value = load.map_or("–".into(), |load| format!("{load}%"));
+        look::gauge(ui, "這台電腦的 CPU", &value, load.unwrap_or(0) as f32 / 100.0, colors.accent);
+        let little = [memory.free < memory.all / 10, disk.free < 5 * 1024];
+        for ((name, room), little) in [("記憶體", memory), (&format!("{drive} 槽"), disk)].into_iter().zip(little) {
+            if room.all > 0 {
+                let part = 1.0 - room.free as f32 / room.all as f32;
+                let value = format!("剩 {}，共 {}", gigabytes(room.free), gigabytes(room.all));
+                look::gauge(ui, name, &value, part, if little { colors.warn } else { colors.accent });
+            }
+        }
+    }
+
     fn side(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.horizontal(|ui| {
@@ -356,6 +389,9 @@ impl App {
                 let text = if self.is_updated() { "新版已經裝好" } else { "正在處理 vm.exe 或 QEMU" };
                 dim(ui, format!("   {text}"));
             }
+            ui.add_space(GAP);
+            let size = vec2(ui.available_width(), 3.0 * (look::GAUGE + 2.0));
+            ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| self.shared(ui));
             ui.add_space(GAP);
             let rest = ui.available_size();
             ui.allocate_ui_with_layout(rest, Layout::top_down(Align::Min), |ui| {

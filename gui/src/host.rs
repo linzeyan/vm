@@ -464,16 +464,84 @@ pub fn all_cpus() -> u32 {
     thread::available_parallelism().map_or(1, |all| all.get() as u32)
 }
 
+/// How much is free, and how much there is, in MB.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Room {
+    pub free: u32,
+    pub all: u32,
+}
+
+/// What all programs on Windows share.
+#[derive(Default)]
+pub struct Computer {
+    /// Of all CPUs together, in percent. None until it was seen twice.
+    pub load: Option<u32>,
+    pub memory: Room,
+    /// The disk with the machines, and its letter.
+    pub disk: Room,
+    pub drive: String,
+    /// How long the CPUs did nothing, and how long there was, when it was last seen.
+    #[cfg(windows)]
+    times: Option<(u64, u64)>,
+}
+
+impl Computer {
+    #[cfg(not(windows))]
+    pub fn look(&mut self, _: &Path) {}
+
+    #[cfg(windows)]
+    pub fn look(&mut self, folder: &Path) {
+        let now = times();
+        if let (Some((idle, all)), Some((idle_before, all_before))) = (now, self.times) {
+            let passed = (all - all_before).max(1);
+            self.load = Some((100 - (idle - idle_before).min(passed) * 100 / passed) as u32);
+        }
+        self.times = now;
+        self.memory = memory();
+        self.disk = disk(folder);
+        self.drive = folder.to_string_lossy().split(':').next().unwrap_or_default().to_uppercase();
+    }
+}
+
+#[cfg(windows)]
+fn times() -> Option<(u64, u64)> {
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetSystemTimes};
+    let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    let ticks = |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+    // Windows counts idle time as time of the kernel.
+    Some((ticks(idle), ticks(kernel) + ticks(user)))
+}
+
+#[cfg(windows)]
+fn memory() -> Room {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut memory = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..unsafe { std::mem::zeroed() } };
+    if unsafe { GlobalMemoryStatusEx(&mut memory) } == 0 {
+        return Room::default();
+    }
+    Room { free: (memory.ullAvailPhys >> 20) as u32, all: (memory.ullTotalPhys >> 20) as u32 }
+}
+
+#[cfg(windows)]
+fn disk(folder: &Path) -> Room {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let folder: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+    let (mut free, mut all) = (0, 0);
+    if unsafe { GetDiskFreeSpaceExW(folder.as_ptr(), &mut free, &mut all, std::ptr::null_mut()) } == 0 {
+        return Room::default();
+    }
+    Room { free: (free >> 20) as u32, all: (all >> 20) as u32 }
+}
+
 /// How much memory this computer has, in MB.
 pub fn all_memory() -> u32 {
     #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        let mut memory =
-            MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..unsafe { std::mem::zeroed() } };
-        if unsafe { GlobalMemoryStatusEx(&mut memory) } != 0 {
-            return (memory.ullTotalPhys >> 20) as u32;
-        }
+    if let Room { all: all @ 1.., .. } = memory() {
+        return all;
     }
     16 * 1024
 }

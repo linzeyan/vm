@@ -13,7 +13,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 
 use crate::app::{App, Page, Pick, Question, Tab};
-use crate::host::{Host, SYSTEMS, plain, read_machines};
+use crate::host::{Host, Room, SYSTEMS, plain, read_machines};
 use crate::look;
 use crate::pages::{name_problem, read_port, user_problem};
 
@@ -88,6 +88,9 @@ impl Fake {
         let pick = move |pick: Pick| picks.iter().for_each(|path| chosen.send((pick.clone(), path.clone())).unwrap());
         let mut app = App::new(host, from, Box::new(pick), picked);
         (app.cpus, app.memory, app.editor) = (12, 12 * 1024, Some("Code.exe".into()));
+        app.computer.load = Some(23);
+        app.computer.memory = Room { free: 2458, all: 12 * 1024 };
+        (app.computer.disk, app.computer.drive) = (Room { free: 4301, all: 120 * 1024 }, "C".into());
         app
     }
 
@@ -412,6 +415,20 @@ fn watching_ends_with_the_window() {
     while watches() > 0 {
         assert!(begin.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn what_windows_has_left_is_always_shown() {
+    let fake = Fake::new();
+    fake.machines(&[RUNNING]);
+    let mut window = fake.open();
+    for page in [Page::New, Page::Settings, Page::Machine("dev".into(), Tab::Overview)] {
+        window.state_mut().page = page;
+        window.run_steps(2);
+        for text in ["這台電腦的 CPU 23%", "記憶體 剩 2.4 GB，共 12 GB", "C 槽 剩 4.2 GB，共 120 GB"] {
+            window.get_by_label(text);
+        }
     }
 }
 

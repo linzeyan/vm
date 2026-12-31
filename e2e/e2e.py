@@ -506,6 +506,54 @@ def memory():
     check(f"QEMU keeps the threads for its disk while it is idle ({threads})", threads >= 64)
 
 
+def out_of_memory():
+    """Programs in a small machine want more memory than it has."""
+    def sh(command, timeout=240):
+        return vm("shell", VM, command, timeout=timeout)
+
+    def works(when):
+        """What people need to go on: a shell, C:, Windows programs, ports and the drive."""
+        t = time.time()
+        same = sh("cat /proc/sys/kernel/random/boot_id")[1] == boot
+        seconds = time.time() - t
+        check(f"{when}, it is the same Linux and a shell opens ({seconds:.1f} s)", same and seconds < 10, sh("uptime"))
+        check(f"{when}, C: and Windows programs work", sh(f"cat {LINUX_HOME}/oom.txt")[1] == "here" and "Microsoft Windows" in sh("cmd.exe /c ver")[1], sh(f"ls {LINUX_HOME}; cmd.exe /c ver"))
+        sh("setsid python3 -m http.server 18300 >/dev/null 2>&1 </dev/null & sleep 2")
+        web = run(["/mnt/c/Windows/System32/curl.exe", "-sS", "--max-time", "10", "-o", "NUL", "-w", "%{http_code}", "http://localhost:18300/"]).stdout
+        sh("pkill -f 'http.server 18300'")
+        check(f"{when}, ports work", web == b"200", (web, vm("port", VM)))
+        check(f"{when}, the drive works", powershell(rf"Get-Content {V}\etc\hostname") == VM, powershell("net use"))
+        lost = sh("systemctl --failed --no-legend --plain; systemctl --user --failed --no-legend --plain")[1]
+        check(f"{when}, no service is missing", lost == "", lost)
+
+    write(f"{HOME}/oom.txt", "here")
+    vm("stop", VM)
+    code, _, err = vm("set", VM, "--mem", "512M")
+    t = time.time()
+    code, _, err = vm("start", VM)
+    check(f"a machine with 512 MB starts ({time.time() - t:.0f} s)", code == 0, err)
+    find_drive()
+    print("     " + sh("free -m | sed -n 2,3p")[1].replace("\n", "\n     "), flush=True)
+    boot = sh("cat /proc/sys/kernel/random/boot_id")[1]
+
+    t = time.time()
+    code, out, err = sh("python3 -c 'x = []\nwhile True: x.append(b\"x\" * 10_000_000)'; echo code=$?")
+    check(f"a program that never has enough is ended, its shell is not ({time.time() - t:.0f} s)", code == 0 and "code=137" in out, (code, out, err))
+    works("after it")
+    t = time.time()
+    sh("for i in $(seq 40); do python3 -c 'import time; x = b\"x\" * 30_000_000; time.sleep(20)' & done; wait")
+    print(f"     40 programs with 30 MB each took {time.time() - t:.0f} s", flush=True)
+    works("after 40 programs")
+    log = read(f"{DATA}/machines/{VM}/serial.log")
+    killed = re.findall(r"Out of memory: Killed process \d+ \((.*?)\)", log)
+    check(f"the boot log tells who was ended: {sorted(set(killed))}", killed, log[-1500:])
+    print("     " + sh("sudo journalctl -k -b --no-pager | grep -c 'Killed process'")[1] + " in the journal", flush=True)
+
+    vm("stop", VM)
+    vm("set", VM, "--mem", "2G")
+    vm("start", VM)
+
+
 def no_space():
     """The disk in the machine is full, or almost. Windows must say so, and keep the file that it could not replace."""
     os.makedirs(f"{HOME}/shared", exist_ok=True)
@@ -1109,6 +1157,7 @@ def main():
     ports()
     watched()
     memory()
+    out_of_memory()
     disk_full()
     starts_at_once()
     login_shell()

@@ -324,12 +324,32 @@ pub fn line(ui: &mut Ui) {
 /// How much of something is used, from 0 to 1.
 pub fn meter(ui: &mut Ui, part: f32, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
-    ui.painter().rect_filled(rect, 3.0, look(ui).track);
+    paint_meter(ui, rect, part, color);
+}
+
+fn paint_meter(ui: &Ui, rect: Rect, part: f32, color: Color32) {
+    let round = rect.height() / 2.0;
+    ui.painter().rect_filled(rect, round, look(ui).track);
     let part = part.clamp(0.0, 1.0);
     if part > 0.0 {
-        let filled = Rect::from_min_size(rect.min, vec2((rect.width() * part).max(6.0), rect.height()));
-        ui.painter().rect_filled(filled, 3.0, color);
+        let filled = Rect::from_min_size(rect.min, vec2((rect.width() * part).max(rect.height()), rect.height()));
+        ui.painter().rect_filled(filled, round, color);
     }
+}
+
+pub const GAUGE: f32 = 32.0;
+
+/// A small line of the list at the left with a meter below.
+pub fn gauge(ui: &mut Ui, name: &str, value: &str, part: f32, color: Color32) {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), GAUGE), Sense::hover());
+    let label = format!("{name} {value}");
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &label));
+    let (look, font) = (look(ui), FontId::proportional(SMALL));
+    let inside = rect.shrink2(vec2(12.0, 0.0));
+    ui.painter().text(inside.left_top(), Align2::LEFT_TOP, name, font.clone(), look.dim);
+    ui.painter().text(inside.right_top(), Align2::RIGHT_TOP, value, font, look.text);
+    let line = Rect::from_min_size(inside.min + vec2(0.0, 20.0), vec2(inside.width(), 4.0));
+    paint_meter(ui, line, part, color);
 }
 
 /// Points from left (0) to right (1), each from bottom (0) to top (1).

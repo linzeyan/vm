@@ -85,7 +85,7 @@ impl Log {
     }
 }
 
-fn gigabytes(megabytes: u32) -> String {
+pub fn gigabytes(megabytes: u32) -> String {
     if megabytes < 1024 {
         return format!("{megabytes} MB");
     }
