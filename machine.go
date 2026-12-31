@@ -38,6 +38,8 @@ type Machine struct {
 
 	InitScript string `json:"initScript,omitempty"`
 	InitDone   bool   `json:"initDone,omitzero"`
+
+	Docker bool `json:"docker,omitzero"` // whether the user switched it on
 }
 
 const settingsFile = "vm.json"

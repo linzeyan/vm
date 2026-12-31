@@ -1,16 +1,19 @@
 //! What the window knows, and what happens when the user wants something.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, Layout, Panel, RichText, Ui, vec2};
 
+use crate::docker::{Show, Sort, ToRun};
 use crate::host::{
-    self, About, Computer, Host, ITSELF, Machine, Message, New, Notice, Power, SYSTEMS, Size, Work, system_name,
+    self, About, Computer, Container, DOCKER_SYSTEM, Docker, Feed, Host, ITSELF, Machine, Message, New, Notice, Power,
+    SYSTEMS, Size, Tail, Work, system_name,
 };
-use crate::look::{self, GAP, Kind, button, button_with, dim, entry, icon, icon_button, look};
+use crate::look::{self, GAP, Kind, button, button_with, choice, dim, entry, icon, icon_button, look};
 use crate::pages::{Log, gigabytes};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -18,6 +21,13 @@ pub enum Page {
     /// There is no machine to show.
     Empty,
     Machine(String, Tab),
+    Docker(Shelf),
+    /// By its id.
+    Container(String),
+    /// The logs of a project of Compose.
+    Project(String),
+    /// A container that is not there yet.
+    Run,
     New,
     Settings,
 }
@@ -30,6 +40,54 @@ pub enum Tab {
 }
 
 const TABS: [(Tab, &str); 3] = [(Tab::Overview, "總覽"), (Tab::Logs, "記錄"), (Tab::Settings, "設定")];
+
+/// A kind of thing that Docker has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shelf {
+    Containers,
+    Images,
+    Volumes,
+    Networks,
+}
+
+impl Shelf {
+    const ALL: [Self; 4] = [Self::Containers, Self::Images, Self::Volumes, Self::Networks];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Containers => "容器",
+            Self::Images => "映像檔",
+            Self::Volumes => "Volume",
+            Self::Networks => "網路",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Containers => icon::CONTAINER,
+            Self::Images => icon::IMAGE,
+            Self::Volumes => icon::VOLUME,
+            Self::Networks => icon::NETWORK,
+        }
+    }
+
+    fn count(self, docker: &Docker) -> usize {
+        match self {
+            Self::Containers => docker.containers.len(),
+            Self::Images => docker.images.len(),
+            Self::Volumes => docker.volumes.len(),
+            Self::Networks => docker.networks.len(),
+        }
+    }
+}
+
+/// What the page of a container shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum View {
+    Log,
+    Info,
+    Usage,
+}
 
 /// What is being done with a machine, or with vm.exe itself.
 pub struct Job {
@@ -60,6 +118,14 @@ pub enum Pick {
 pub enum Question {
     Delete(String),
     Cut(String),
+    /// Anything else that cannot be undone: what to do is in the job of that name.
+    Sure {
+        heading: String,
+        text: String,
+        yes: &'static str,
+        job: String,
+        work: Vec<Work>,
+    },
 }
 
 /// How much of the computer a machine used, for the graphs.
@@ -68,6 +134,16 @@ pub struct Sample {
     pub at: Instant,
     pub load: u32,
     pub held: u32,
+}
+
+impl Sample {
+    fn add_to(self, samples: &mut VecDeque<Self>) {
+        samples.push_back(self);
+        // One that is older stays, for the left end of the line.
+        while samples.get(1).is_some_and(|second| self.at - second.at > SHOWN) {
+            samples.pop_front();
+        }
+    }
 }
 
 pub const SHOWN: Duration = Duration::from_secs(120);
@@ -87,6 +163,7 @@ pub struct App {
     pub first_version: Option<String>,
     /// Whether vm.exe just found that there is no newer version.
     pub newest: bool,
+    /// By the name of the machine. What is about something in it has "/" and a name for that behind it.
     pub jobs: BTreeMap<String, Job>,
     pub failures: BTreeMap<String, Failure>,
     pub page: Page,
@@ -97,6 +174,27 @@ pub struct App {
     pub question: Option<Question>,
     pub samples: BTreeMap<String, VecDeque<Sample>>,
     pub log: Log,
+    /// The machine whose Docker is shown, if the user chose one.
+    pub docker_of: Option<String>,
+    pub docker: Option<(String, Feed<Option<Arc<Docker>>>)>,
+    seen: Option<Arc<Docker>>,
+    pub used: BTreeMap<String, VecDeque<Sample>>,
+    /// Of these containers.
+    pub container_logs: Option<(Vec<String>, Feed<Tail>)>,
+    /// What Docker knows about a container, by its id and its state.
+    pub inspected: Option<(String, Feed<Vec<u8>>)>,
+    /// How big the volumes are, for as long as there are so many.
+    pub sizes: Option<(usize, Feed<Vec<u8>>)>,
+    pub view: View,
+    pub show: Show,
+    pub sort: (Sort, bool),
+    pub search: String,
+    /// In the log of a container.
+    pub search_log: String,
+    /// The projects of Compose whose containers are not shown.
+    pub closed: BTreeSet<String>,
+    pub to_run: ToRun,
+    pub to_pull: String,
     pub editor: Option<PathBuf>,
     pub copied: Option<(String, Instant)>,
     pub cpus: u32,
@@ -133,6 +231,21 @@ impl App {
             question: None,
             samples: BTreeMap::new(),
             log: Log::default(),
+            docker_of: None,
+            docker: None,
+            seen: None,
+            used: BTreeMap::new(),
+            container_logs: None,
+            inspected: None,
+            sizes: None,
+            view: View::Log,
+            show: Show::All,
+            sort: (Sort::Name, false),
+            search: String::new(),
+            search_log: String::new(),
+            closed: BTreeSet::new(),
+            to_run: ToRun::default(),
+            to_pull: String::new(),
             editor: host::editor(),
             copied: None,
             cpus: host::all_cpus(),
@@ -179,13 +292,12 @@ impl App {
             let samples = self.samples.entry(machine.name.clone()).or_default();
             if machine.power == Power::Off {
                 samples.clear();
+                if self.failures.get(&machine.name).is_some_and(|its| its.code == "still on") {
+                    self.failures.remove(&machine.name);
+                }
                 continue;
             }
-            samples.push_back(Sample { at: now, load: machine.load, held: machine.held });
-            // One that is older stays, for the left end of the line.
-            while samples.get(1).is_some_and(|second| now - second.at > SHOWN) {
-                samples.pop_front();
-            }
+            Sample { at: now, load: machine.load, held: machine.held }.add_to(samples);
         }
         self.samples.retain(|name, _| machines.iter().any(|machine| machine.name == *name));
         self.machines = Some(machines);
@@ -197,11 +309,93 @@ impl App {
         let gone = match &self.page {
             Page::Machine(name, _) => self.find(name).is_none() && !self.jobs.contains_key(name),
             Page::Empty => true,
-            Page::New | Page::Settings => false,
+            _ => false,
         };
         if gone && self.machines.is_some() {
             let first = self.machines.iter().flatten().next().map(|machine| machine.name.clone());
             self.page = first.map_or(Page::Empty, |name| Page::Machine(name, Tab::Overview));
+        }
+    }
+
+    /// The machine whose Docker is shown, or the one that could have it.
+    pub fn docker_machine(&self) -> Option<&Machine> {
+        let can = || self.machines.iter().flatten().filter(|its| its.system == DOCKER_SYSTEM);
+        let chosen = can().find(|its| self.docker_of.as_ref() == Some(&its.name));
+        let on = || can().find(|its| its.docker && its.power == Power::On);
+        chosen.or_else(on).or_else(|| can().find(|its| its.docker)).or_else(|| can().next())
+    }
+
+    pub fn docker(&self) -> Option<Arc<Docker>> {
+        self.docker.as_ref()?.1.seen.lock().expect("no thread panics").clone()
+    }
+
+    /// Whether the machine, or its Docker, is about to be off.
+    fn goes_off(&self, machine: &str) -> bool {
+        let ends = |work: &Work| matches!(work, Work::Stop | Work::Cut | Work::Delete | Work::Docker(false));
+        self.jobs.get(machine).is_some_and(|job| job.all.iter().any(ends))
+    }
+
+    /// Keeps what vm.exe tells about Docker the same as what the page shows.
+    pub fn follow_docker(&mut self) {
+        const PAUSE: Duration = Duration::from_secs(3);
+        fn over<T>(feed: &Feed<T>) -> bool {
+            feed.ended() && feed.since.elapsed() > PAUSE
+        }
+        let on = |its: &&Machine| its.docker && its.power == Power::On && !self.goes_off(&its.name);
+        let machine = self.docker_machine().filter(on);
+        let machine = machine.map(|its| its.name.clone());
+        let same = self.docker.as_ref().map(|(name, _)| name) == machine.as_ref();
+        if !same || self.docker.as_ref().is_some_and(|(_, feed)| over(feed)) {
+            self.docker = machine.clone().map(|name| (name.clone(), self.host.watch_docker(&name)));
+        }
+        let Some((machine, docker)) = machine.zip(self.docker()) else {
+            (self.container_logs, self.inspected, self.sizes) = (None, None, None);
+            return;
+        };
+        if self.seen.as_ref().is_none_or(|seen| !Arc::ptr_eq(seen, &docker)) {
+            self.remember(&docker);
+            self.seen = Some(docker.clone());
+        }
+
+        let shown: Vec<&Container> = match &self.page {
+            Page::Container(id) => docker.containers.iter().filter(|its| its.id == *id).collect(),
+            Page::Project(name) => docker.containers.iter().filter(|its| its.project == *name).collect(),
+            _ => Vec::new(),
+        };
+        if shown.is_empty() && docker.on && matches!(self.page, Page::Container(_) | Page::Project(_)) {
+            self.page = Page::Docker(Shelf::Containers);
+        }
+        let logs = self.view == View::Log || matches!(self.page, Page::Project(_));
+        let names: Vec<String> = shown.iter().filter(|_| logs).map(|its| its.name.clone()).collect();
+        let again = self.container_logs.as_ref().is_some_and(|(_, feed)| over(feed) && feed.failure().is_none());
+        if again || self.container_logs.as_ref().map_or(&[][..], |(names, _)| names) != names {
+            let follow = |names: Vec<String>| (names.clone(), self.host.follow_logs(&machine, &names));
+            self.container_logs = (!names.is_empty()).then(|| follow(names));
+        }
+
+        let about = shown.first().filter(|_| self.view == View::Info);
+        let state = about.map(|its| format!("{} {}", its.id, its.state));
+        if self.inspected.as_ref().map(|(state, _)| state) != state.as_ref() {
+            let feed = about.map(|its| self.host.answer(&machine, &["docker", "inspect", &its.id]));
+            self.inspected = state.zip(feed);
+        }
+        let volumes = (self.page == Page::Docker(Shelf::Volumes)).then_some(docker.volumes.len());
+        if self.sizes.as_ref().map(|(count, _)| *count) != volumes {
+            let ask = || self.host.answer(&machine, &["docker", "system", "df", "--verbose", "--format", "json"]);
+            self.sizes = volumes.map(|count| (count, ask()));
+        }
+    }
+
+    fn remember(&mut self, docker: &Docker) {
+        let now = Instant::now();
+        self.used.retain(|id, _| docker.containers.iter().any(|its| its.id == *id));
+        for container in &docker.containers {
+            let samples = self.used.entry(container.id.clone()).or_default();
+            if container.runs() {
+                Sample { at: now, load: container.load, held: container.held }.add_to(samples);
+            } else {
+                samples.clear();
+            }
         }
     }
 
@@ -218,6 +412,7 @@ impl App {
 
     fn done(&mut self, machine: String, done: Result<(), Notice>) {
         let Some(job) = self.jobs.remove(&machine) else { return };
+        self.inspected = None;
         if machine == ITSELF {
             self.newest = done.is_ok() && job.all == [Work::Update];
         }
@@ -227,7 +422,10 @@ impl App {
         let failure = match done {
             Ok(()) => job.warning.map(|text| Failure { text, again: Vec::new(), code: String::new() }),
             Err(notice) => {
-                let text = notice.say(&machine).unwrap_or_default();
+                let mut text = notice.say(&machine).unwrap_or_default();
+                if let Some(about) = job.all.last().and_then(Work::about) {
+                    text = format!("{about}：{text}");
+                }
                 let made = self.find(&machine).is_some();
                 // A machine that is there cannot be made again.
                 let again = job.all.into_iter().filter(|work| !(made && matches!(work, Work::New(_)))).collect();
@@ -257,7 +455,7 @@ impl App {
             self.newest = false;
         }
         self.host.work(machine, all.clone());
-        let text = all[0].begin().into();
+        let text = all[0].begin();
         let job = Job { all, text, percent: None, since: Instant::now(), warning: None };
         self.jobs.insert(machine.into(), job);
     }
@@ -318,6 +516,7 @@ impl App {
     pub fn ui(&mut self, ui: &mut Ui) {
         self.hear();
         self.look_at_computer(ui);
+        self.follow_docker();
         let colors = look(ui);
         let side = egui::Frame::new().fill(colors.side).inner_margin(egui::Margin::symmetric(10, 12));
         Panel::left("machines").exact_size(248.0).resizable(false).show_separator_line(false).frame(side).show_inside(
@@ -332,6 +531,10 @@ impl App {
             match self.page.clone() {
                 Page::Empty => self.empty_page(ui),
                 Page::Machine(name, tab) => self.machine_page(ui, &name, tab),
+                Page::Docker(shelf) => self.docker_page(ui, shelf),
+                Page::Container(id) => self.container_page(ui, &id),
+                Page::Project(name) => self.project_page(ui, &name),
+                Page::Run => self.run_page(ui),
                 Page::New => self.new_page(ui),
                 Page::Settings => self.settings_page(ui),
             }
@@ -381,7 +584,7 @@ impl App {
         });
         ui.add_space(4.0);
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            if entry(ui, "設定", "", None, self.page == Page::Settings).clicked() {
+            if look::shelf(ui, icon::SETTINGS, "設定", None, self.page == Page::Settings).clicked() {
                 self.page = Page::Settings;
             }
             let news = self.jobs.contains_key(ITSELF) || self.is_updated();
@@ -406,24 +609,58 @@ impl App {
         let all: Vec<_> = there.chain(coming).collect();
         for (name, system) in all {
             let (state, color) = self.state(&name, look(ui));
-            let open = match &self.page {
-                Page::Machine(shown, tab) if *shown == name => Some(*tab),
-                _ => None,
-            };
+            let open = matches!(&self.page, Page::Machine(shown, _) if *shown == name);
             let about =
                 if self.jobs.contains_key(&name) { state } else { format!("{} · {state}", system_name(&system)) };
-            if entry(ui, &name, &about, Some(color), false).clicked() && open.is_none() {
-                self.page = Page::Machine(name.clone(), Tab::Overview);
+            if entry(ui, &name, &about, Some(color), open).clicked() && !open {
+                self.page = Page::Machine(name, Tab::Overview);
             }
-            let Some(tab) = open.filter(|_| self.find(&name).is_some()) else { continue };
-            ui.indent(&name, |ui| {
-                for (this, text) in TABS {
-                    if entry(ui, text, "", None, this == tab).clicked() {
-                        self.page = Page::Machine(name.clone(), this);
+        }
+        if self.docker_machine().is_some() {
+            self.shelves(ui);
+        }
+    }
+
+    fn shelves(&mut self, ui: &mut Ui) {
+        let Some((shown, has_docker)) = self.docker_machine().map(|its| (its.name.clone(), its.docker)) else { return };
+        let can_be_shown = self.machines.iter().flatten().filter(|its| its.docker || its.name == shown);
+        let can_be_shown: Vec<String> = can_be_shown.map(|its| its.name.clone()).collect();
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.set_min_height(look::HEIGHT);
+            ui.add_space(12.0);
+            ui.label(RichText::new("Docker").family(look::bold()).size(15.0));
+            if can_be_shown.len() < 2 {
+                return;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let of = look::chooser(ui, &shown);
+                egui::Popup::menu(&of).show(|ui| {
+                    for name in &can_be_shown {
+                        if button(ui, Kind::Quiet, name).clicked() {
+                            self.docker_of = Some(name.clone());
+                            self.page = Page::Docker(Shelf::Containers);
+                            ui.close();
+                        }
                     }
-                }
+                });
             });
-            ui.add_space(4.0);
+        });
+        let docker = self.docker().filter(|docker| docker.on);
+        for shelf in Shelf::ALL {
+            if !has_docker && shelf != Shelf::Containers {
+                break;
+            }
+            let open = match &self.page {
+                Page::Docker(open) => *open == shelf,
+                Page::Container(_) | Page::Project(_) | Page::Run => shelf == Shelf::Containers,
+                _ => false,
+            };
+            let count = docker.as_ref().map(|docker| shelf.count(docker));
+            if look::shelf(ui, shelf.icon(), shelf.name(), count, open).clicked() {
+                self.search.clear();
+                self.page = Page::Docker(shelf);
+            }
         }
     }
 
@@ -460,6 +697,7 @@ impl App {
             Question::Cut(name) => {
                 (format!("要強制關機 {name} 嗎？"), "就像直接拔掉電源，還沒存的檔案會不見。", "強制關機")
             }
+            Question::Sure { heading, text, yes, .. } => (heading.clone(), text.as_str(), *yes),
         };
         let mut answer = None;
         let shown = egui::Modal::new("question".into()).frame(egui::Frame::popup(ui.style()).inner_margin(20)).show(
@@ -470,7 +708,8 @@ impl App {
                 ui.label(RichText::new(heading).family(look::bold()).size(17.0));
                 ui.label(text);
                 ui.add_space(GAP);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let row = vec2(ui.available_width(), look::HEIGHT);
+                ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
                     if button(ui, Kind::Danger, yes).clicked() {
                         answer = Some(true);
                     }
@@ -488,6 +727,7 @@ impl App {
         match question {
             Question::Delete(name) if sure => self.start(&name, Work::Delete),
             Question::Cut(name) if sure => self.start(&name, Work::Cut),
+            Question::Sure { job, work, .. } if sure => self.start_all(&job, work),
             _ => {}
         }
     }
@@ -505,6 +745,11 @@ impl App {
                 let Some(machine) = machine else { return };
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.actions(ui, &machine, busy));
             });
+            if self.find(name).is_some()
+                && let Page::Machine(_, tab) = &mut self.page
+            {
+                choice(ui, &TABS, tab);
+            }
         });
     }
 
@@ -536,7 +781,7 @@ impl App {
         });
         if on
             && button_with(ui, Kind::Main, icon::SHELL, "開啟終端機").clicked()
-            && let Err(why) = host::open_shell(&self.host.program, &name)
+            && let Err(why) = host::open_shell(&self.host.program, &name, None)
         {
             let text = format!("沒辦法開啟終端機：{why}");
             self.failures.insert(name, Failure { text, again: Vec::new(), code: String::new() });

@@ -3,6 +3,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod app;
+mod docker;
 mod host;
 mod look;
 mod pages;

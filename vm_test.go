@@ -1017,8 +1017,9 @@ func TestFilesOfOthersAreReadOnly(t *testing.T) {
 	}
 }
 
-// VDITerm shows its own words for an error it knows by its code, and a line it cannot read would be lost.
-func TestProgramsGetOneNoticePerLine(t *testing.T) {
+// noticesOf returns what programs hear while do runs.
+func noticesOf(t *testing.T, do func()) string {
+	t.Helper()
 	stderr := os.Stderr
 	defer func() { asJSON, os.Stderr = false, stderr }()
 	f, err := os.Create(filepath.Join(t.TempDir(), "notices"))
@@ -1027,19 +1028,26 @@ func TestProgramsGetOneNoticePerLine(t *testing.T) {
 	}
 	defer f.Close()
 	asJSON, os.Stderr = true, f
-
-	tell("starting", "starting %s", "dev")
-	download := &progress{code: "qemu", total: 1000, live: true}
-	for range 25 {
-		download.Write(make([]byte, 1))
-	}
-	download.Write(make([]byte, 975))
-	tellError(fmt.Errorf("outer: %w", problemf("memory", "two\nlines")))
-	tellError(errUsage)
+	do()
 	b, err := os.ReadFile(f.Name())
 	if err != nil {
 		t.Fatal(err)
 	}
+	return string(b)
+}
+
+// VDITerm shows its own words for an error it knows by its code, and a line it cannot read would be lost.
+func TestProgramsGetOneNoticePerLine(t *testing.T) {
+	told := noticesOf(t, func() {
+		tell("starting", "starting %s", "dev")
+		download := &progress{code: "qemu", total: 1000, live: true}
+		for range 25 {
+			download.Write(make([]byte, 1))
+		}
+		download.Write(make([]byte, 975))
+		tellError(fmt.Errorf("outer: %w", problemf("memory", "two\nlines")))
+		tellError(errUsage)
+	})
 	want := `{"event":"starting","text":"starting dev"}
 {"event":"downloading","code":"qemu","percent":0}
 {"event":"downloading","code":"qemu","percent":1}
@@ -1048,8 +1056,8 @@ func TestProgramsGetOneNoticePerLine(t *testing.T) {
 {"event":"error","code":"memory","text":"outer: two\nlines"}
 {"event":"error","code":"usage","text":"usage"}
 `
-	if string(b) != want {
-		t.Errorf("got %s", b)
+	if told != want {
+		t.Errorf("got %s", told)
 	}
 }
 

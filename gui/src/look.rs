@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     Align, Align2, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Layout,
     Margin, Rect, Response, RichText, Sense, Shadow, Shape, Stroke, StrokeKind, TextEdit, TextStyle, Theme, Ui,
@@ -78,7 +79,7 @@ fn of(theme: Theme) -> &'static Look {
 
 pub const GAP: f32 = 8.0;
 pub const HEIGHT: f32 = 32.0;
-const ROUND: f32 = 6.0;
+pub const ROUND: f32 = 6.0;
 
 /// Characters of Segoe MDL2 Assets, which Windows 10 and 11 have.
 pub mod icon {
@@ -90,6 +91,20 @@ pub mod icon {
     pub const COPY: &str = "\u{e8c8}";
     pub const WEB: &str = "\u{e774}";
     pub const DELETE: &str = "\u{e74d}";
+    pub const START: &str = "\u{e768}";
+    pub const STOP: &str = "\u{e71a}";
+    pub const BACK: &str = "\u{e72b}";
+    pub const DOWN: &str = "\u{e70d}";
+    pub const RIGHT: &str = "\u{e76c}";
+    pub const SETTINGS: &str = "\u{e713}";
+    pub const CONTAINER: &str = "\u{e7b8}";
+    pub const IMAGE: &str = "\u{e81e}";
+    pub const VOLUME: &str = "\u{eda2}";
+    pub const NETWORK: &str = "\u{e968}";
+    pub const PROJECT: &str = "\u{e8a9}";
+    pub const RESTART: &str = "\u{e72c}";
+    pub const LOG: &str = "\u{e8fd}";
+    pub const UP: &str = "\u{e70e}";
 }
 
 pub fn bold() -> FontFamily {
@@ -218,6 +233,22 @@ pub fn button_with(ui: &mut Ui, kind: Kind, icon: &str, text: &str) -> Response 
     draw_button(ui, kind, icon, text)
 }
 
+/// Opens a menu to choose something else than `text`.
+pub fn chooser(ui: &mut Ui, text: &str) -> Response {
+    let look = look(ui);
+    let shape = ui.painter().layout_no_wrap(text.into(), FontId::proportional(BODY), look.text);
+    let (rect, response) = ui.allocate_exact_size(vec2(shape.size().x + 40.0, HEIGHT), Sense::click());
+    named(ui, &response, text);
+    if response.hovered() {
+        ui.painter().rect_filled(rect, ROUND, look.hover);
+    }
+    focus(ui, &response, ROUND);
+    let arrow = pos2(rect.right() - 17.0, rect.center().y);
+    ui.painter().text(arrow, Align2::CENTER_CENTER, icon::DOWN, FontId::new(10.0, icons()), look.dim);
+    ui.painter().galley(pos2(rect.left() + 12.0, rect.center().y - shape.size().y / 2.0), shape, look.text);
+    response
+}
+
 /// `name` says what it does, to those who point at it or cannot see it.
 pub fn icon_button(ui: &mut Ui, icon: &str, name: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(HEIGHT, HEIGHT), Sense::click());
@@ -237,7 +268,7 @@ fn named(ui: &Ui, response: &Response, name: &str) {
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, name));
 }
 
-fn focus(ui: &Ui, response: &Response, round: f32) {
+pub fn focus(ui: &Ui, response: &Response, round: f32) {
     if response.has_focus() {
         let stroke = Stroke::new(2.0_f32, look(ui).accent);
         ui.painter().rect_stroke(response.rect, round, stroke, StrokeKind::Outside);
@@ -297,8 +328,17 @@ pub fn card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
 
 /// A line of a card: what it is at the left, and what can be done with it at the right.
 pub fn row(ui: &mut Ui, name: &str, about: &str, right: impl FnOnce(&mut Ui)) {
+    row_at(ui, Align::Center, name, about, right);
+}
+
+/// Like `row`, for something at the right that is higher than a button.
+pub fn tall_row(ui: &mut Ui, name: &str, about: &str, right: impl FnOnce(&mut Ui)) {
+    row_at(ui, Align::Min, name, about, right);
+}
+
+fn row_at(ui: &mut Ui, align: Align, name: &str, about: &str, right: impl FnOnce(&mut Ui)) {
     let wide = ui.available_width();
-    ui.allocate_ui_with_layout(vec2(wide, HEIGHT), Layout::right_to_left(Align::Center), |ui| {
+    ui.allocate_ui_with_layout(vec2(wide, HEIGHT), Layout::right_to_left(align), |ui| {
         right(ui);
         let left = ui.available_width();
         ui.allocate_ui_with_layout(vec2(left, HEIGHT), Layout::top_down(Align::Min), |ui| {
@@ -479,6 +519,75 @@ pub fn entry(ui: &mut Ui, name: &str, about: &str, dot_color: Option<Option<Colo
     if let Some(color) = dot_color {
         dot(ui, pos2(rect.left() + 16.0, rect.top() + if about.is_empty() { 16.0 } else { 15.0 }), color);
     }
+    response
+}
+
+/// A line of the list at the left for a kind of things, and how many of them there are.
+pub fn shelf(ui: &mut Ui, icon: &str, name: &str, count: Option<usize>, chosen: bool) -> Response {
+    let look = look(ui);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click());
+    let label = name.to_string();
+    response.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, chosen, &label));
+    if chosen || response.hovered() {
+        ui.painter().rect_filled(rect, ROUND, if chosen { look.chosen } else { look.hover });
+    }
+    focus(ui, &response, ROUND);
+    let y = rect.center().y;
+    let color = if chosen { look.accent } else { look.dim };
+    ui.painter().text(pos2(rect.left() + 19.0, y), Align2::CENTER_CENTER, icon, FontId::new(15.0, icons()), color);
+    ui.painter().text(pos2(rect.left() + 36.0, y), Align2::LEFT_CENTER, name, FontId::proportional(BODY), look.text);
+    if let Some(count) = count {
+        let at = pos2(rect.right() - 12.0, y);
+        ui.painter().text(at, Align2::RIGHT_CENTER, count, FontId::proportional(SMALL), look.dim);
+    }
+    response
+}
+
+/// How a line of a table is written.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Words {
+    Name,
+    Plain,
+    Small,
+    /// A small one that is chosen.
+    SmallHot,
+}
+
+/// One line, cut where there is no more room.
+pub fn words(ui: &Ui, at: egui::Pos2, align: Align2, text: &str, how: Words, width: f32) {
+    let look = look(ui);
+    let (font, color) = match how {
+        Words::Name => (FontId::new(BODY, bold()), look.text),
+        Words::Plain => (FontId::proportional(BODY), look.text),
+        Words::Small => (FontId::proportional(SMALL), look.dim),
+        Words::SmallHot => (FontId::proportional(SMALL), look.text),
+    };
+    let mut job = LayoutJob::simple_singleline(text.into(), font, color);
+    job.wrap = TextWrapping::truncate_at_width(width);
+    let shape = ui.painter().layout_job(job);
+    ui.painter().galley(align.anchor_size(at, shape.size()).min, shape, color);
+}
+
+/// What things look like that have the same kind of name: its first letter on a colour of its own.
+pub fn tile_of(ui: &Ui, rect: Rect, kind: &str) {
+    const COLORS: [u32; 6] = [0x3a6ea5, 0x2e7d5b, 0x8a5a9e, 0xa8562f, 0x4f6475, 0xa33f5f];
+    let hash = kind.bytes().fold(5381_u32, |hash, byte| hash.wrapping_mul(33) ^ u32::from(byte));
+    ui.painter().rect_filled(rect, 7.0, rgb(COLORS[hash as usize % COLORS.len()]));
+    let letter: String = kind.chars().find(|c| c.is_alphanumeric()).into_iter().flat_map(char::to_uppercase).collect();
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, letter, FontId::new(15.0, bold()), Color32::WHITE);
+}
+
+pub fn icon_in(ui: &Ui, rect: Rect, icon: &str, size: f32, color: Color32) {
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::new(size, icons()), color);
+}
+
+/// Several lines of text.
+pub fn area(ui: &mut Ui, text: &mut String, hint: &str, width: f32, name: &str) -> Response {
+    let hint = RichText::new(hint).color(look(ui).dim);
+    let edit = TextEdit::multiline(text).hint_text(hint).desired_width(width - 20.0).desired_rows(2);
+    let response = ui.add(edit.margin(Margin::symmetric(10, 6)));
+    let label = name.to_string();
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, &label));
     response
 }
 

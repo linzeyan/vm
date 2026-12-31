@@ -34,6 +34,7 @@ const usage = `vm runs Linux machines on Windows.
                            change the size; a disk can only grow
   vm port NAME             show the ports of the machine that Windows reaches at localhost, all of them by itself
   vm port NAME 8080:80     let localhost:8080 lead to port 80 as well; undo it with: vm port NAME 8080 --remove
+  vm docker NAME on|off    install Docker in the machine and start it, or stop it; only in ubuntu so far
   vm rm NAME [--yes]       delete a machine and everything in it
   vm qemu                  show which QEMU runs the machines
   vm qemu download|PATH    download it, or use the one in a folder that you have
@@ -41,7 +42,7 @@ const usage = `vm runs Linux machines on Windows.
   vm version
 
   vm --json COMMAND...     for programs: ls, port, qemu and version print JSON, and every line on stderr is a JSON object;
-                           there is also: vm --json watch
+                           there is also: vm --json watch, and vm --json docker NAME with watch, logs CONTAINER... or pull IMAGE
 `
 
 var errUsage = problemf("usage", "usage")
@@ -133,16 +134,13 @@ func run(args []string) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		if !m.running() {
-			return 1, problemf("off", "%s is off", m.Name)
-		}
-		client, err := m.waitForLogin()
+		client, err := m.loginIfOn()
 		if err != nil {
 			return 1, err
 		}
 		defer client.Close()
 		return m.shell(client, commandLine(args[1:]), os.Stdin, os.Stdout)
-	case "set", "port":
+	case "set", "port", "docker":
 		if len(args) == 0 {
 			return 2, errUsage
 		}
@@ -150,8 +148,11 @@ func run(args []string) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		if command == "port" {
+		switch command {
+		case "port":
 			return 0, m.port(args[1:])
+		case "docker":
+			return 0, m.docker(args[1:])
 		}
 		return 0, m.set(args[1:])
 	case "new":
@@ -350,6 +351,7 @@ type status struct {
 	User   string `json:"user"`
 	Script string `json:"script"`
 	Folder string `json:"folder"`
+	Docker bool   `json:"docker"`
 	Load   int    `json:"load,omitzero"` // of all its CPUs together, in percent, only from watch
 	HeldMB int    `json:"heldMB,omitzero"`
 
@@ -360,7 +362,7 @@ type status struct {
 func (m *Machine) outside() status {
 	return status{
 		Name: m.Name, System: m.System, State: "stopped", CPUs: m.CPUs, MemoryMB: m.MemoryMB, UsedGB: m.diskUsedGB(), DiskGB: m.DiskGB,
-		Init: m.initState(), User: m.User, Script: m.InitScript, Folder: m.path(""),
+		Init: m.initState(), User: m.User, Script: m.InitScript, Folder: m.path(""), Docker: m.Docker,
 	}
 }
 

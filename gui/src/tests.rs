@@ -12,27 +12,41 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 
-use crate::app::{App, Page, Pick, Question, Tab};
-use crate::host::{Host, Room, SYSTEMS, plain, read_machines};
+use crate::app::{App, Failure, Page, Pick, Question, Shelf, Tab, View};
+use crate::docker::{Sort, ToRun, read_mount, read_time, read_variable};
+use crate::host::{Host, Power, Room, SYSTEMS, Tail, Work, plain, read_machines};
 use crate::look;
 use crate::pages::{name_problem, read_port, user_problem};
 
-/// `machines` is what `watch` prints when it changes. `do` runs for everything that is not a question.
+/// `machines` is what `watch` prints when it changes, `containers` is the same for Docker, and `log` is of any container.
+/// `do` runs for everything that is not a question.
 const PROGRAM: &str = r#"#!/bin/sh
 cd "$(dirname "$0")" || exit
 [ "$1" = --json ] || exit 9
 shift
-case $1 in
-watch)
-	[ ! -e old ] || { echo '{"event":"error","code":"usage","text":"usage"}' >&2; exit 2; }
+follow() {
 	exec 3<&0
 	(cat <&3 >/dev/null; kill $$) &
 	last=
 	while :; do
-		now=$(cat machines)
+		now=$(cat "$1")
 		[ "$now" = "$last" ] || { printf '%s\n' "$now"; last=$now; }
 		sleep 0.02
-	done ;;
+	done
+}
+case "$1 $3" in
+"watch ")
+	[ ! -e old ] || { echo '{"event":"error","code":"usage","text":"usage"}' >&2; exit 2; }
+	follow machines ;;
+"docker watch") follow containers ;;
+"docker logs") follow log ;;
+"run docker")
+	case $4 in
+	inspect) cat inspect; exit ;;
+	system) echo '{"Volumes":[{"Name":"shop_data","Size":"48.2MB"},{"Name":"old","Size":"0B"}]}'; exit ;;
+	esac ;;
+esac
+case $1 in
 version) cat version; exit ;;
 qemu) [ $# = 1 ] && { cat qemu; exit; } ;;
 esac
@@ -41,11 +55,28 @@ printf '%s\n' "$*" >>asked
 "#;
 
 const RUNNING: &str = r#"{"name":"dev","system":"ubuntu","state":"running","cpus":4,"memoryMB":4096,"usedGB":12.34,"diskGB":40,"drive":"V:",
-"resized":false,"init":"done","user":"me","script":"C:\\Users\\me\\setup.sh","folder":"FOLDER","load":37,"heldMB":2650,"ports":[
+"resized":false,"init":"done","docker":false,"user":"me","script":"C:\\Users\\me\\setup.sh","folder":"FOLDER","load":37,"heldMB":2650,"ports":[
 {"windows":3000,"machine":3000,"problem":"","added":false},{"windows":8080,"machine":80,"problem":"","added":true},
 {"windows":5432,"machine":5432,"problem":"in use or reserved on Windows","added":false}]}"#;
 const STOPPED: &str = r#"{"name":"build","system":"debian","state":"stopped","cpus":2,"memoryMB":2048,"usedGB":1.9,"diskGB":20,"drive":"",
-"resized":false,"init":"","user":"dev","script":"","folder":"FOLDER","ports":[]}"#;
+"resized":false,"init":"","docker":false,"user":"dev","script":"","folder":"FOLDER","ports":[]}"#;
+
+const CONTAINERS: &str = r#"{"on":true,"containers":[
+{"id":"aaa","name":"db","project":"","service":"","image":"postgres:18","imageID":"i2","created":1767000000,"state":"exited","exitCode":137,"load":0,"heldMB":0,"ports":[],"volumes":[],"networks":["bridge"]},
+{"id":"bbb","name":"web","project":"","service":"","image":"nginx:alpine","imageID":"i1","created":1767100000,"state":"running","exitCode":0,"load":3,"heldMB":45,"ports":[80,5432],"volumes":[],"networks":["bridge"]},
+{"id":"ccc","name":"shop-api-1","project":"shop","service":"api","image":"ghcr.io/shop/api:2","imageID":"i3","created":1767100000,"state":"running","exitCode":0,"load":21,"heldMB":310,"ports":[3000],"volumes":[],"networks":["shop_default"]},
+{"id":"ddd","name":"shop-db-1","project":"shop","service":"db","image":"postgres:18","imageID":"i2","created":1767100000,"state":"running","exitCode":0,"load":4,"heldMB":128,"ports":[],"volumes":["shop_data"],"networks":["shop_default"]},
+{"id":"eee","name":"shop-job-1","project":"shop","service":"job","image":"ghcr.io/shop/api:2","imageID":"i3","created":1767100000,"state":"exited","exitCode":1,"load":0,"heldMB":0,"ports":[],"volumes":[],"networks":["shop_default"]}],
+"images":[{"id":"i1","names":["nginx:alpine"],"mb":74,"created":1766000000},{"id":"i2","names":["postgres:18"],"mb":468,"created":1765000000},
+{"id":"i3","names":["ghcr.io/shop/api:2"],"mb":212,"created":1767000000},{"id":"i4","names":["busybox:latest","busybox:1.37"],"mb":4,"created":1727000000},{"id":"sha256:i5","names":[],"mb":212,"created":1766900000},{"id":"sha256:i6","names":["ghcr.io/shop/api"],"mb":211,"created":1766900000}],
+"volumes":[{"name":"old","project":""},{"name":"shop_data","project":"shop"}],
+"networks":[{"name":"bridge","driver":"bridge","subnet":"172.17.0.0/16","project":""},{"name":"host","driver":"host","subnet":"","project":""},{"name":"left","driver":"bridge","subnet":"172.19.0.0/16","project":""},{"name":"shop_default","driver":"bridge","subnet":"172.18.0.0/16","project":"shop"}]}"#;
+const NO_CONTAINERS: &str = r#"{"on":true,"containers":[],"images":[],"volumes":[],"networks":[]}"#;
+
+const INSPECT: &str = r#"[{"Id":"bbb","Created":"2026-01-01T00:00:00Z","Path":"/docker-entrypoint.sh","Args":["nginx","-g","daemon off;"],"State":{"StartedAt":"2026-01-01T00:00:01.5Z"},
+"HostConfig":{"RestartPolicy":{"Name":"unless-stopped"}},"Config":{"Env":["TZ=Asia/Taipei","NGINX_VERSION=1.29.4"]},
+"Mounts":[{"Type":"bind","Source":"/mnt/c/Users/me/site","Destination":"/usr/share/nginx/html","RW":false},{"Type":"volume","Name":"cache","Source":"/var/lib/docker/volumes/cache/_data","Destination":"/var/cache","RW":true}],
+"NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.2"}},"Ports":{"80/tcp":[{"HostIp":"0.0.0.0","HostPort":"80"}],"443/tcp":null,"5432/tcp":[{"HostIp":"0.0.0.0","HostPort":"5432"}]}}}]"#;
 
 struct Fake {
     folder: PathBuf,
@@ -62,9 +93,17 @@ impl Fake {
         fake.put("asked", "");
         fake.put("do", "");
         fake.machines(&[]);
-        fake.put("vm.exe", PROGRAM);
-        fs::set_permissions(fake.folder.join("vm.exe"), fs::Permissions::from_mode(0o700)).unwrap();
+        fake.containers(CONTAINERS);
+        fake.put("log", "ready");
+        fake.put("inspect", INSPECT);
+        fake.program(PROGRAM);
         fake
+    }
+
+    fn program(&self, text: &str) {
+        fs::write(self.folder.join("program"), text).unwrap();
+        fs::set_permissions(self.folder.join("program"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(self.folder.join("program"), self.folder.join("vm.exe")).unwrap();
     }
 
     /// Never seen half written.
@@ -76,6 +115,18 @@ impl Fake {
     fn machines(&self, all: &[&str]) {
         let all = format!("[{}]", all.join(",")).replace('\n', "").replace("FOLDER", self.folder.to_str().unwrap());
         self.put("machines", &all);
+    }
+
+    fn containers(&self, json: &str) {
+        self.put("containers", &json.replace('\n', ""));
+    }
+
+    /// How many of our vm.exe run with these arguments.
+    fn follows(&self, args: &str) -> usize {
+        let all = std::process::Command::new("ps").args(["axww", "-o", "args"]).output().unwrap();
+        let program = format!("{}/vm.exe --json {args}", self.folder.display());
+        // A shell that waits for the input to end looks the same.
+        String::from_utf8_lossy(&all.stdout).lines().filter(|line| line.ends_with(&program)).count().min(1)
     }
 
     fn asked(&self) -> Vec<String> {
@@ -399,23 +450,611 @@ fn a_vm_exe_that_is_missing_or_old_is_told() {
 fn watching_ends_with_the_window() {
     let fake = Fake::new();
     let window = fake.open();
-    let watches = || {
-        let all = fs::read_dir("/proc")
-            .unwrap()
-            .flatten()
-            .filter_map(|process| fs::read(process.path().join("cmdline")).ok());
-        let program = fake.folder.to_str().unwrap().to_string();
-        all.filter(|line| String::from_utf8_lossy(line).contains(&program)).count()
-    };
-    assert!(watches() > 0);
+    assert_eq!(fake.follows("watch"), 1);
     drop(window);
     // The thread notices it when there is news, and a real window takes its pipes along when it ends.
     fake.machines(&[STOPPED]);
     let begin = Instant::now();
-    while watches() > 0 {
+    while fake.follows("watch") > 0 {
         assert!(begin.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+const WITH_DOCKER: (&str, &str) = ("\"docker\":false", "\"docker\":true");
+
+fn docker_is_seen(app: &App) -> bool {
+    app.docker().is_some()
+}
+
+/// A window that shows the containers of the machine "dev", which is on and has Docker.
+fn with_containers(fake: &Fake) -> Harness<'static, App> {
+    fake.machines(&[&RUNNING.replace(WITH_DOCKER.0, WITH_DOCKER.1), STOPPED]);
+    let mut window = fake.open();
+    click(&mut window, "容器");
+    until(&mut window, docker_is_seen);
+    window
+}
+
+/// The names in the table of containers, from top to bottom.
+fn table(window: &Harness<App>) -> Vec<String> {
+    let names = ["db", "web", "shop", "shop-api-1", "shop-db-1", "shop-job-1"];
+    let high = |name: &&str| {
+        let mut all = window.query_all_by_label(name);
+        let line = all.rfind(|node| node.accesskit_node().role() == Role::Button)?;
+        Some((line.rect().top() as i32, name.to_string()))
+    };
+    let mut lines: Vec<_> = names.iter().filter_map(high).collect();
+    lines.sort();
+    lines.into_iter().map(|(_, name)| name).collect()
+}
+
+#[test]
+fn docker_is_switched_on_with_one_click() {
+    let fake = Fake::new();
+    fake.put("do", "echo '{\"event\":\"downloading\",\"code\":\"docker\",\"percent\":37}' >&2; until [ -e go ]; do sleep 0.02; done");
+    fake.machines(&[RUNNING]);
+    let mut window = fake.open();
+    assert!(window.query_by_label("映像檔").is_none(), "there are no images without Docker");
+    click(&mut window, "容器");
+    window.get_by_label("在 dev 啟用 Docker");
+    assert_eq!(fake.follows("docker dev watch"), 0, "there is nothing to ask Docker");
+    click(&mut window, "啟用 Docker");
+    until(&mut window, |app| app.jobs["dev"].percent == Some(37));
+    window.get_by_label("正在下載 Docker…");
+    assert!(window.query_by_label("啟用 Docker").is_none());
+
+    fake.containers(NO_CONTAINERS);
+    fake.machines(&[&RUNNING.replace(WITH_DOCKER.0, WITH_DOCKER.1)]);
+    fake.put("go", "");
+    idle(&mut window);
+    until(&mut window, docker_is_seen);
+    window.get_by_label("還沒有容器");
+    window.get_by_label("映像檔");
+    assert_eq!(fake.asked(), ["docker dev on"]);
+}
+
+#[test]
+fn the_log_shows_why_docker_could_not_be_installed() {
+    let fake = Fake::new();
+    fake.put("do", "echo '{\"event\":\"error\",\"code\":\"docker\",\"text\":\"exit code 100\"}' >&2; exit 1");
+    fake.put("docker.log", "E: no route to download.docker.com\n");
+    fake.machines(&[RUNNING]);
+    let mut window = fake.open();
+    click(&mut window, "容器");
+    click(&mut window, "啟用 Docker");
+    idle(&mut window);
+    window.get_by_label("Docker 沒有設定好。看過記錄後可以再試一次。");
+    window.get_by_label("再試一次");
+    click(&mut window, "看記錄");
+    window.get_by_label("E: no route to download.docker.com");
+}
+
+#[test]
+fn containers_are_started_stopped_and_deleted() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    window.get_by_label("3 個執行中，共 5 個");
+    click(&mut window, "啟動 db");
+    click(&mut window, "停止 web");
+    idle(&mut window);
+    let mut asked = fake.asked();
+    asked.sort();
+    assert_eq!(asked, ["run dev docker start aaa", "run dev docker stop bbb"]);
+
+    click(&mut window, "刪除 web…");
+    window.get_by_label_contains("它還在執行");
+    click(&mut window, "取消");
+    assert_eq!(fake.asked().len(), 2);
+    click(&mut window, "刪除 web…");
+    click(&mut window, "刪除");
+    idle(&mut window);
+    click(&mut window, "清理…");
+    window.get_by_label("會刪除 db、shop-job-1。沒有放在 Volume 或資料夾裡的檔案會一起刪掉。");
+    click(&mut window, "刪除");
+    idle(&mut window);
+    assert_eq!(fake.asked()[2..], ["run dev docker rm --force bbb", "run dev docker container rm aaa eee"]);
+}
+
+/// The one who answers saw a list, and only what was in it may be gone.
+#[test]
+fn only_what_the_question_was_about_is_deleted() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    click(&mut window, "清理…");
+    fake.containers(&CONTAINERS.replacen("\"state\":\"running\"", "\"state\":\"exited\"", 1));
+    until(&mut window, |app| {
+        app.docker().is_some_and(|its| its.containers.iter().filter(|its| !its.runs()).count() == 3)
+    });
+    click(&mut window, "刪除");
+    idle(&mut window);
+    assert_eq!(fake.asked(), ["run dev docker container rm aaa eee"], "web stopped after that");
+}
+
+#[test]
+fn a_project_is_deleted_as_a_whole_also_when_only_a_part_is_shown() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    click(&mut window, "已停止");
+    assert_eq!(table(&window), ["shop", "shop-job-1", "db"]);
+    window.get_by_label("停止 shop");
+    click(&mut window, "刪除 shop…");
+    window.get_by_label("會停止並刪除它的 3 個容器和網路。Volume 會留著。");
+}
+
+#[test]
+fn what_docker_refuses_is_told_with_the_name_of_the_container() {
+    let fake = Fake::new();
+    fake.put(
+        "do",
+        "printf 'Error response from daemon: container is marked for removal\\n\\nRun docker --help\\n' >&2; exit 1",
+    );
+    let mut window = with_containers(&fake);
+    click(&mut window, "啟動 db");
+    idle(&mut window);
+    window.get_by_label("db：container is marked for removal");
+    fake.put("do", "");
+    click(&mut window, "再試一次");
+    idle(&mut window);
+    assert_eq!(fake.asked(), ["run dev docker start aaa"; 2]);
+    assert!(window.query_by_label_contains("marked for removal").is_none());
+}
+
+#[test]
+fn a_container_that_is_busy_does_not_keep_the_others_waiting() {
+    let fake = Fake::new();
+    fake.put("do", "until [ -e go ]; do sleep 0.02; done");
+    let mut window = with_containers(&fake);
+    click(&mut window, "停止 web");
+    click(&mut window, "停止 web");
+    click(&mut window, "停止 shop");
+    click(&mut window, "停止 shop-api-1");
+    click(&mut window, "啟動 db");
+    assert_eq!(window.state().jobs.len(), 3, "the project is stopping, and its containers with it");
+    fake.put("go", "");
+    idle(&mut window);
+    assert_eq!(fake.asked().len(), 4, "two for the project; a second click on a busy one does nothing");
+}
+
+#[test]
+fn a_project_is_one_line_that_can_be_opened_and_controlled() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    assert_eq!(table(&window), ["shop", "shop-api-1", "shop-db-1", "shop-job-1", "db", "web"]);
+    click(&mut window, "shop");
+    assert_eq!(table(&window), ["shop", "db", "web"]);
+    write(&mut window, "搜尋", "API");
+    assert_eq!(table(&window), ["shop", "shop-api-1", "shop-job-1"], "what is searched is shown even if it is closed");
+    window.state_mut().search.clear();
+    window.run_steps(2);
+    click(&mut window, "shop");
+
+    click(&mut window, "停止 shop");
+    idle(&mut window);
+    click(&mut window, "刪除 shop…");
+    window.get_by_label("會停止並刪除它的 3 個容器和網路。Volume 會留著。");
+    click(&mut window, "刪除");
+    idle(&mut window);
+    // Compose leaves out what `docker compose run` started.
+    let stop = ["run dev docker compose --progress quiet --project-name shop stop", "run dev docker stop ccc ddd"];
+    let down = "run dev docker compose --progress quiet --project-name shop down --remove-orphans";
+    assert_eq!(fake.asked(), [&stop[..], &stop[..], &[down]].concat());
+
+    click(&mut window, "看 shop 的記錄");
+    until(&mut window, |_| fake.follows("docker dev logs shop-api-1 shop-db-1 shop-job-1") == 1);
+}
+
+#[test]
+fn the_busiest_containers_can_be_put_first() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    click(&mut window, "用CPU排序");
+    assert_eq!(table(&window), ["shop", "shop-api-1", "shop-db-1", "shop-job-1", "web", "db"]);
+    click(&mut window, "用CPU排序");
+    assert_eq!(table(&window), ["shop", "shop-job-1", "shop-db-1", "shop-api-1", "db", "web"]);
+    click(&mut window, "執行中");
+    assert_eq!(table(&window), ["shop", "shop-db-1", "shop-api-1", "web"]);
+    click(&mut window, "已停止");
+    assert_eq!(table(&window), ["shop", "shop-job-1", "db"]);
+}
+
+#[test]
+fn a_log_is_only_asked_for_while_it_is_shown() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    click(&mut window, "web");
+    let lines = |app: &App| app.container_logs.as_ref().map_or(0, |(_, feed)| feed.seen.lock().unwrap().lines.len());
+    until(&mut window, |app| lines(app) == 1);
+    window.get_by_label("ready");
+    assert_eq!((fake.follows("docker dev watch"), fake.follows("docker dev logs web")), (1, 1));
+    fake.put("log", "GET /");
+    until(&mut window, |app| lines(app) == 2);
+    write(&mut window, "在記錄裡找", "get");
+    window.get_by_label("GET /");
+    assert!(window.query_by_label("ready").is_none());
+
+    click(&mut window, "回到容器");
+    assert_eq!(window.state().page, Page::Docker(Shelf::Containers));
+    until(&mut window, |_| fake.follows("docker dev logs web") == 0);
+}
+
+#[test]
+fn a_log_that_cannot_be_read_is_told_and_not_asked_for_again() {
+    let fake = Fake::new();
+    let refuse = r#"echo "$*" >>asked; echo '{"event":"error","text":"configured logging driver does not support reading"}' >&2; exit 1 ;;"#;
+    fake.program(&PROGRAM.replace("follow log ;;", refuse));
+    let mut window = with_containers(&fake);
+    click(&mut window, "web");
+    until(&mut window, |app| app.container_logs.as_ref().is_some_and(|(_, feed)| feed.ended()));
+    window.get_by_label("這個容器的記錄不是由 Docker 保存，在這裡看不到。");
+    window.state_mut().container_logs.as_mut().unwrap().1.since -= Duration::from_secs(60);
+    window.run_steps(2);
+    assert_eq!(fake.asked(), ["docker dev logs web"]);
+    fake.program(PROGRAM);
+    click(&mut window, "再試一次");
+    until(&mut window, |_| fake.follows("docker dev logs web") == 1);
+    assert!(window.query_by_label_contains("在這裡看不到").is_none());
+}
+
+#[test]
+fn the_page_of_a_container_says_how_it_was_made() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    click(&mut window, "web");
+    click(&mut window, "資訊");
+    until(&mut window, |app| app.inspected.as_ref().is_some_and(|(_, feed)| feed.ended()));
+    for text in [
+        "/docker-entrypoint.sh nginx -g daemon off;",
+        "隨 Docker 啟動，除非自己停止它",
+        "沒有對外",
+        "虛擬機的 5432，Windows 連不到",
+        "C:\\Users\\me\\site，唯讀",
+        "Volume cache",
+        "172.17.0.2",
+        "TZ=Asia/Taipei",
+    ] {
+        window.get_by_label(text);
+    }
+    assert_eq!(window.get_all_by_label("localhost:8080").count(), 2, "for the browser and to read");
+    fake.put("inspect", &INSPECT.replace("172.17.0.2", "172.17.0.9"));
+    click(&mut window, "停止");
+    idle(&mut window);
+    until(&mut window, |app| app.inspected.as_ref().is_some_and(|(_, feed)| feed.ended()));
+    window.get_by_label("172.17.0.9");
+    fake.containers(NO_CONTAINERS);
+    until(&mut window, |app| app.page == Page::Docker(Shelf::Containers));
+}
+
+#[test]
+fn a_new_container_is_run_as_the_user_describes_it() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    click(&mut window, "新增容器");
+    click(&mut window, "執行");
+    assert_eq!(window.state().page, Page::Run, "there is no image yet");
+    write(&mut window, "要執行的映像檔", "nginx:alpine");
+    write(&mut window, "連接埠", "8081");
+    write(&mut window, "掛載", "C:\\my site:/data:ro\nfiles:/files");
+    write(&mut window, "環境變數", "A=it's b\n\nC=");
+    write(&mut window, "指令", "sleep 5");
+    click(&mut window, "隨 Docker 啟動");
+    click(&mut window, "執行");
+    assert_eq!(window.state().page, Page::Docker(Shelf::Containers));
+    idle(&mut window);
+    let run = |create: &str| {
+        format!(
+            "run dev sh -c id=$(docker create {create}) && {{ docker start $id || {{ docker rm --volumes $id; exit 1; }}; }}"
+        )
+    };
+    let create = "--restart unless-stopped -p 8081:8081 -e 'A=it'\\''s b' -e 'C=' \
+        -v '/mnt/c/my site:/data:ro' -v 'files:/files' 'nginx:alpine' sleep 5";
+    assert_eq!(fake.asked(), [run(create)]);
+
+    click(&mut window, "新增容器");
+    write(&mut window, "要執行的映像檔", "redis");
+    write(&mut window, "名稱", "cache");
+    click(&mut window, "執行");
+    idle(&mut window);
+    assert_eq!(fake.asked()[1..], ["docker dev pull redis", &run("--name cache 'redis'")]);
+}
+
+/// Otherwise it is the shell of the machine that sees them.
+#[test]
+fn what_only_a_shell_understands_is_for_the_one_of_the_container() {
+    for (typed, right) in [
+        ("sleep 5", "sleep 5"),
+        ("redis-server --requirepass 'a b' --dir=\"/x y\"", "redis-server --requirepass 'a b' --dir=\"/x y\""),
+        ("sh -c 'echo $HOME && ls *'", "sh -c 'echo $HOME && ls *'"),
+        (r"echo a\;b", r"echo a\;b"),
+        ("npm install && npm start", "sh -c 'npm install && npm start'"),
+        ("echo $HOME", "sh -c 'echo $HOME'"),
+        ("sh -c \"echo $HOME\"", "sh -c 'sh -c \"echo $HOME\"'"),
+        ("ls *", "sh -c 'ls *'"),
+        ("echo it's", "sh -c 'echo it'\\''s'"),
+        (r"echo \", r"sh -c 'echo \'"),
+    ] {
+        let its = ToRun { image: "box".into(), command: typed.into(), ..ToRun::default() };
+        let begin = format!("id=$(docker create 'box' {right}) && ");
+        assert!(its.command().starts_with(&begin), "{typed}: {}", its.command());
+    }
+}
+
+#[test]
+fn the_text_of_an_env_file_is_understood() {
+    for (line, right) in [
+        ("TZ=Asia/Taipei", Some("TZ=Asia/Taipei")),
+        ("export KEY = \"a b\"", Some("KEY=a b")),
+        ("NAME='it is # 1' # the first", Some("NAME=it is # 1")),
+        ("COLOR=#fff # white", Some("COLOR=#fff")),
+        ("A=it's b", Some("A=it's b")),
+        ("QUOTED=\"a\"b", Some("QUOTED=\"a\"b")),
+        ("EMPTY=", Some("EMPTY=")),
+        ("URL=http://x/?a=1&b=2", Some("URL=http://x/?a=1&b=2")),
+        ("=x", None),
+        ("NAME", None),
+        ("two words=x", None),
+    ] {
+        assert_eq!(read_variable(line).as_deref(), right, "{line}");
+    }
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    click(&mut window, "新增容器");
+    write(&mut window, "要執行的映像檔", "nginx:alpine");
+    write(&mut window, "環境變數", "# database\n\n  # DB=old\nexport DB=\"new one\"\n");
+    click(&mut window, "執行");
+    idle(&mut window);
+    assert!(fake.asked()[0].contains("docker create -e 'DB=new one' 'nginx:alpine'"), "{:?}", fake.asked());
+}
+
+#[test]
+fn a_new_container_that_fails_can_be_changed() {
+    let fake = Fake::new();
+    fake.put("do", "echo 'Error response from daemon: failed to set up container networking: Bind for 0.0.0.0:8080 failed: port is already allocated' >&2; exit 1");
+    let mut window = with_containers(&fake);
+    click(&mut window, "新增容器");
+    write(&mut window, "要執行的映像檔", "nginx:alpine");
+    write(&mut window, "連接埠", "8080:80");
+    click(&mut window, "執行");
+    idle(&mut window);
+    window.get_by_label("nginx:alpine：虛擬機裡已經有程式在用 8080，請換一個連接埠。");
+    click(&mut window, "修改");
+    assert_eq!((window.state().page.clone(), window.state().to_run.ports.as_str()), (Page::Run, "8080:80"));
+    assert!(window.state().failures.is_empty());
+}
+
+#[test]
+fn a_container_that_cannot_be_described_is_not_run() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    click(&mut window, "新增容器");
+    write(&mut window, "要執行的映像檔", "nginx");
+    for (field, wrong, why) in [
+        ("名稱", "-a", "開頭要是英文或數字"),
+        ("連接埠", "80:x", "寫成 8080:80"),
+        ("掛載", "D:\\x:/data", "只能用 C 槽的"),
+        ("環境變數", "=x", "名稱=內容"),
+    ] {
+        write(&mut window, field, wrong);
+        window.get_by_label_contains(why);
+        click(&mut window, "執行");
+        assert_eq!(window.state().page, Page::Run, "{field}");
+        window.state_mut().to_run = ToRun { image: "nginx".into(), ..ToRun::default() };
+        window.run_steps(2);
+    }
+    click(&mut window, "執行");
+    idle(&mut window);
+    assert_eq!(fake.asked().len(), 2);
+}
+
+#[test]
+fn only_images_that_no_container_uses_are_deleted() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    click(&mut window, "映像檔");
+    window.get_by_label("共 6 個");
+    click(&mut window, "刪除 nginx:alpine…");
+    assert_eq!(window.state().question, None);
+    click(&mut window, "刪除 busybox:latest…");
+    click(&mut window, "刪除");
+    idle(&mut window);
+    click(&mut window, "刪除 沒有名稱（i5）…");
+    click(&mut window, "刪除");
+    idle(&mut window);
+    click(&mut window, "刪除 ghcr.io/shop/api（i6）…");
+    click(&mut window, "刪除");
+    idle(&mut window);
+    let remove = "run dev docker image rm";
+    let asked = ["busybox:latest busybox:1.37", "sha256:i5", "sha256:i6"].map(|images| format!("{remove} {images}"));
+    assert_eq!(fake.asked(), asked, "a name without a tag would be that of the latest one");
+
+    write(&mut window, "要下載的映像檔", "redis:8");
+    window.key_press(egui::Key::Enter);
+    window.run_steps(3);
+    idle(&mut window);
+    assert_eq!(fake.asked().last().unwrap(), "docker dev pull redis:8");
+    click(&mut window, "用 nginx:alpine 新增容器");
+    assert_eq!((window.state().page.clone(), window.state().to_run.image.as_str()), (Page::Run, "nginx:alpine"));
+
+    click(&mut window, "映像檔");
+    click(&mut window, "用 沒有名稱（i5） 新增容器");
+    click(&mut window, "執行");
+    idle(&mut window);
+    assert!(fake.asked().last().unwrap().contains("docker create 'i5'"));
+    assert!(!fake.asked().contains(&"docker dev pull i5".into()), "it is here and has no name to download");
+    click(&mut window, "映像檔");
+    click(&mut window, "清理…");
+    click(&mut window, "刪除");
+    idle(&mut window);
+    let clean = ["image rm busybox:latest busybox:1.37 sha256:i5 sha256:i6", "builder prune --force"];
+    assert!(fake.asked().ends_with(&clean.map(|command| format!("run dev docker {command}"))), "{:?}", fake.asked());
+}
+
+#[test]
+fn volumes_and_networks_that_are_used_stay() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    click(&mut window, "Volume");
+    until(&mut window, |app| app.sizes.as_ref().is_some_and(|(_, feed)| feed.ended()));
+    click(&mut window, "刪除 shop_data…");
+    assert_eq!(window.state().question, None);
+    click(&mut window, "刪除 old…");
+    window.get_by_label("裡面的檔案會一起刪掉，救不回來。");
+    click(&mut window, "刪除");
+    idle(&mut window);
+    click(&mut window, "網路");
+    assert!(window.query_by_label("刪除 bridge…").is_none(), "Docker needs its own");
+    click(&mut window, "清理…");
+    window.get_by_label("會刪除沒有容器在用的 1 個網路。Docker 內建的會留著。");
+    click(&mut window, "刪除");
+    idle(&mut window);
+    assert_eq!(fake.asked(), ["run dev docker volume rm old", "run dev docker network rm left"]);
+}
+
+#[test]
+fn docker_is_switched_off_after_a_question() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    window.state_mut().page = Page::Machine("dev".into(), Tab::Settings);
+    window.run_steps(2);
+    click(&mut window, "停用…");
+    window.get_by_label("要停用 dev 的 Docker 嗎？");
+    assert_eq!(fake.asked().len(), 0);
+    click(&mut window, "停用");
+    idle(&mut window);
+    assert_eq!(fake.asked(), ["docker dev off"]);
+}
+
+#[test]
+fn a_machine_that_shuts_down_takes_no_orders_for_docker() {
+    let fake = Fake::new();
+    fake.put(
+        "do",
+        "until [ -e go ]; do sleep 0.02; done; echo '{\"event\":\"error\",\"code\":\"still on\"}' >&2; exit 1",
+    );
+    let mut window = with_containers(&fake);
+    window.state_mut().start("dev", Work::Stop);
+    window.run_steps(3);
+    window.get_by_label("正在關機…");
+    assert!(table(&window).is_empty() && window.query_by_label("新增容器").is_none());
+
+    fake.put("go", "");
+    idle(&mut window);
+    window.get_by_label_contains("過了 90 秒還沒關機");
+    until(&mut window, docker_is_seen);
+    assert_eq!(table(&window).len(), 6, "it is still on, and so is Docker");
+
+    let off = STOPPED.replace("build", "dev").replace("debian", "ubuntu").replace(WITH_DOCKER.0, WITH_DOCKER.1);
+    fake.machines(&[&off]);
+    until(&mut window, |app| app.find("dev").unwrap().power == Power::Off);
+    window.get_by_label("dev 沒有開機");
+    assert!(window.query_by_label_contains("過了 90 秒").is_none(), "it did shut down after all");
+}
+
+#[test]
+fn what_docker_lacks_is_told_and_can_be_done() {
+    let fake = Fake::new();
+    fake.machines(&[STOPPED]);
+    let mut window = fake.open();
+    assert!(window.query_by_label("容器").is_none(), "no machine here can have Docker");
+    let off = STOPPED.replace("debian", "ubuntu").replace(WITH_DOCKER.0, WITH_DOCKER.1);
+    fake.machines(&[&off]);
+    until(&mut window, |app| app.find("build").unwrap().docker);
+    click(&mut window, "容器");
+    window.get_by_label("build 沒有開機");
+    assert_eq!(fake.follows("docker build watch"), 0);
+    window.get_all_by_label("開機").last().unwrap().click();
+    window.run_steps(3);
+    idle(&mut window);
+
+    fake.containers(&NO_CONTAINERS.replace("true", "false"));
+    fake.machines(&[&off.replace("stopped", "running").replace("\"ports\"", "\"load\":1,\"heldMB\":9,\"ports\"")]);
+    until(&mut window, docker_is_seen);
+    window.get_by_label("正在等 Docker 啟動…");
+    window.state_mut().docker.as_mut().unwrap().1.since -= Duration::from_secs(60);
+    window.run_steps(2);
+    click(&mut window, "重新啟動 Docker");
+    idle(&mut window);
+    assert_eq!(fake.asked(), ["start build", "run build sudo systemctl restart docker.socket docker.service"]);
+}
+
+#[test]
+fn the_machine_whose_docker_is_shown_can_be_chosen() {
+    let fake = Fake::new();
+    let dev = RUNNING.replace(WITH_DOCKER.0, WITH_DOCKER.1);
+    fake.machines(&[&dev, &dev.replace("\"dev\"", "\"work\"")]);
+    let mut window = fake.open();
+    until(&mut window, docker_is_seen);
+    assert_eq!(window.state().docker_machine().unwrap().name, "dev");
+    click(&mut window, "dev");
+    click(&mut window, "work");
+    until(&mut window, |app| app.docker.as_ref().is_some_and(|(name, _)| name == "work"));
+    until(&mut window, |_| fake.follows("docker dev watch") == 0);
+}
+
+#[test]
+fn the_containers_of_a_machine_can_be_seen_while_another_gets_docker() {
+    let fake = Fake::new();
+    fake.put("do", "until [ -e go ]; do sleep 0.02; done");
+    let mut window = with_containers(&fake);
+    fake.machines(&[&RUNNING.replace(WITH_DOCKER.0, WITH_DOCKER.1), &RUNNING.replace("\"dev\"", "\"work\"")]);
+    until(&mut window, |app| app.find("work").is_some());
+    window.state_mut().page = Page::Machine("work".into(), Tab::Settings);
+    window.run_steps(2);
+    click(&mut window, "啟用 Docker");
+    assert!(table(&window).is_empty());
+    click(&mut window, "work");
+    click(&mut window, "dev");
+    until(&mut window, docker_is_seen);
+    assert_eq!(table(&window).len(), 6);
+    fake.put("go", "");
+    idle(&mut window);
+}
+
+#[test]
+fn what_docker_writes_is_understood() {
+    assert_eq!(read_time("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(read_time("2024-02-29T12:34:56.789Z"), Some(1_709_210_096));
+    assert_eq!(read_time("2026-12-31T23:59:59Z"), Some(1_798_761_599));
+    assert_eq!(read_time("0001-01-01T00:00:00Z"), None, "it never started");
+    assert_eq!(read_time("soon"), None);
+    for (typed, right) in [
+        ("C:\\a b\\c:/data", Some("/mnt/c/a b/c:/data")),
+        ("c:/x:/data:ro", Some("/mnt/c/x:/data:ro")),
+        ("files:/data", Some("files:/data")),
+        ("/home/me:/data", Some("/home/me:/data")),
+        ("D:\\x:/data", None),
+        ("/data", None),
+        (":/data", None),
+        ("C:\\data", None),
+        ("é", None),
+        ("", None),
+    ] {
+        assert_eq!(read_mount(typed).as_deref(), right, "{typed}");
+    }
+}
+
+/// So many that drawing all of them would be felt.
+#[test]
+fn hundreds_of_containers_are_as_fast_as_a_few() {
+    let line = CONTAINERS.lines().nth(2).unwrap();
+    let many: Vec<_> = (0..500)
+        .map(|n| line.replace("\"bbb\"", &format!("\"{n:03}\"")).replace("web", &format!("web-{n:03}")))
+        .collect();
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    fake.containers(&CONTAINERS.replace(line, &many.join("")));
+    until(&mut window, |app| app.docker().is_some_and(|docker| docker.containers.len() > 500));
+    let shown = window.query_all_by_label_contains("停止 web-").count();
+    assert!((5..40).contains(&shown), "{shown} lines are drawn");
+}
+
+#[test]
+fn a_log_without_end_does_not_fill_the_memory() {
+    let mut tail = Tail::default();
+    (0..Tail::LINES + 10).for_each(|number| tail.add(format!("\x1b[32m{number}\x1b[0m\r\n").as_bytes()));
+    assert_eq!((tail.lines.len(), tail.lines[0].as_str()), (Tail::LINES, "10"));
+    (0..200).for_each(|_| tail.add(&[b'x'; 64 << 10]));
+    assert!(tail.lines.len() <= 64, "{} long lines are kept", tail.lines.len());
 }
 
 #[test]
@@ -569,10 +1208,90 @@ fn every_page_can_be_drawn() {
         draw("stopped", Box::new(move |app| app.page = page("build", Tab::Overview)));
         draw("logs", Box::new(move |app| app.page = page("dev", Tab::Logs)));
         draw("size", Box::new(move |app| app.page = page("dev", Tab::Settings)));
+        draw("docker-off", Box::new(|app| app.page = Page::Docker(Shelf::Containers)));
         draw("new", Box::new(|app| app.page = Page::New));
         draw("settings", Box::new(|app| app.page = Page::Settings));
         draw("delete", Box::new(|app| app.question = Some(Question::Delete("build".into()))));
     }
+    let docker = Fake::new();
+    let dev = RUNNING.replace(WITH_DOCKER.0, WITH_DOCKER.1);
+    docker.machines(&[&dev, STOPPED]);
+    let log = (1..80).map(|n| {
+        format!("172.17.0.1 - - [31/Dec/2026:09:{:02}:12 +0000] \"GET /{n} HTTP/1.1\" 200 {}\n", n % 60, n * 37)
+    });
+    docker.put("log", &log.collect::<String>());
+    let show = |page: Page, change: fn(&mut App)| {
+        move |app: &mut App| {
+            app.page = page;
+            change(app);
+            let ready = |app: &App| {
+                app.docker().is_some()
+                    && app.container_logs.as_ref().is_none_or(|(_, feed)| feed.seen.lock().unwrap().lines.len() > 70)
+                    && app.inspected.as_ref().is_none_or(|(_, feed)| feed.ended())
+                    && app.sizes.as_ref().is_none_or(|(_, feed)| feed.ended())
+            };
+            let begin = Instant::now();
+            app.follow_docker();
+            while !ready(app) && begin.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+                app.follow_docker();
+            }
+        }
+    };
+    let web = || Page::Container("bbb".into());
+    let small = vec2(820.0, 520.0);
+    for (theme, suffix) in [(Theme::Dark, "dark"), (Theme::Light, "light")] {
+        for (name, shelf) in [
+            ("containers", Shelf::Containers),
+            ("images", Shelf::Images),
+            ("volumes", Shelf::Volumes),
+            ("networks", Shelf::Networks),
+        ] {
+            picture(&docker, &format!("{name}-{suffix}"), theme, size, show(Page::Docker(shelf), |_| {}));
+            picture(&docker, &format!("{name}-small-{suffix}"), theme, small, show(Page::Docker(shelf), |_| {}));
+        }
+        picture(&docker, &format!("container-log-{suffix}"), theme, size, show(web(), |_| {}));
+        picture(
+            &docker,
+            &format!("container-info-{suffix}"),
+            theme,
+            if theme == Theme::Dark { size } else { small },
+            show(web(), |app| app.view = View::Info),
+        );
+        picture(&docker, &format!("container-usage-{suffix}"), theme, size, show(web(), |app| app.view = View::Usage));
+        picture(&docker, &format!("project-{suffix}"), theme, size, show(Page::Project("shop".into()), |_| {}));
+        picture(
+            &docker,
+            &format!("run-{suffix}"),
+            theme,
+            size,
+            show(Page::Run, |app| {
+                app.to_run.image = "nginx:alpine".into();
+                app.to_run.mounts = "D:\\資料:/data".into();
+            }),
+        );
+    }
+    picture(
+        &docker,
+        "containers-busy-dark",
+        Theme::Dark,
+        size,
+        show(Page::Docker(Shelf::Containers), |app| {
+            app.sort = (Sort::Load, true);
+            app.start("dev/+redis:8", Work::Pull("redis:8".into()));
+            app.jobs.get_mut("dev/+redis:8").unwrap().percent = Some(42);
+            let failure = Failure {
+                text: "db：container is marked for removal".into(),
+                again: vec![Work::Start],
+                code: String::new(),
+            };
+            app.failures.insert("dev/aaa".into(), failure);
+        }),
+    );
+    docker.machines(&[&dev, &dev.replace("\"dev\"", "\"work\"")]);
+    docker.containers(NO_CONTAINERS);
+    picture(&docker, "containers-none-light", Theme::Light, size, show(Page::Docker(Shelf::Containers), |_| {}));
+
     let empty = Fake::new();
     empty.put("qemu", r#"{"path":""}"#);
     picture(&empty, "empty-dark", Theme::Dark, size, |_| {});

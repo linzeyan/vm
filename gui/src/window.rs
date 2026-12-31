@@ -11,7 +11,7 @@ use egui::{Context, ViewportCommand, ViewportId};
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use egui_winit::accesskit_winit;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::platform::windows::IconExtWindows;
@@ -118,15 +118,30 @@ impl ApplicationHandler<Event> for Program {
     }
 }
 
+/// Where a window is in the middle of what the taskbar leaves free, or nothing if it is too big for that.
+fn middle(event_loop: &ActiveEventLoop, window: LogicalSize<f64>) -> Option<LogicalPosition<f64>> {
+    const TITLE: f64 = 32.0;
+    const TASKBAR: f64 = 48.0;
+    let monitor = event_loop.primary_monitor()?;
+    let screen = monitor.size().to_logical::<f64>(monitor.scale_factor());
+    let left = (screen.width - window.width) / 2.0;
+    let top = (screen.height - window.height - TITLE - TASKBAR) / 2.0;
+    (left >= 0.0 && top >= 0.0).then(|| LogicalPosition::new(left, top))
+}
+
 impl View {
     fn new(event_loop: &ActiveEventLoop, egui: &Context, proxy: &EventLoopProxy<Event>) -> Self {
         let icon = Icon::from_resource(1, None).ok();
-        let attributes = Window::default_attributes()
+        let size = LogicalSize::new(1080.0, 720.0);
+        let place = middle(event_loop, size);
+        let mut attributes = Window::default_attributes()
             .with_title("vm")
-            .with_inner_size(LogicalSize::new(1080, 720))
+            .with_inner_size(size)
             .with_min_inner_size(LogicalSize::new(820, 520))
+            .with_maximized(place.is_none())
             .with_window_icon(icon)
             .with_visible(false);
+        attributes.position = place.map(Into::into);
         let window = Rc::new(event_loop.create_window(attributes).expect("Windows opens a window"));
         let context = softbuffer::Context::new(window.clone()).expect("the window can be drawn");
         let surface = softbuffer::Surface::new(&context, window.clone()).expect("the window can be drawn");

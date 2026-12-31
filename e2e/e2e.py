@@ -1039,6 +1039,69 @@ def old_machine():
     check("its own SSH server stays on", int(vm("shell", VM, AT_22)[1]) > 0)
 
 
+def docker():
+    """Docker in the machine, and what vm-gui.exe needs of it. Downloads 130 MB."""
+    def start(*args):
+        return subprocess.Popen([EXE, "--json", "docker", VM, *args], env=ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def until(right, seconds=60):
+        end = time.time() + seconds
+        while time.time() < end and not right():
+            time.sleep(0.1)
+        return right()
+
+    def container(name="web"):
+        return next((c for c in now.get("containers", []) if c["name"] == name), {})
+
+    now, log = {}, []
+
+    def listen():
+        for line in watching.stdout:
+            now.clear()
+            now.update(json.loads(line))
+
+    t = time.time()
+    code, out, seen = notices("docker", VM, "on", timeout=1200)
+    percents = [n["percent"] for n in seen if (n["event"], n.get("code")) == ("downloading", "docker")]
+    check(f"docker on ({time.time() - t:.0f} s)", code == 0 and json.loads(vm("--json", "ls")[1])[0]["docker"], (code, out, seen))
+    check("it tells how far the download is", percents == sorted(percents) and percents[-1:] == [100] or not percents, percents)
+    watching = start("watch")
+    threading.Thread(target=listen, daemon=True).start()
+    check("watch shows that Docker is on, with nothing in it", until(lambda: now.get("on") and not now["containers"]), now)
+
+    code, out, seen = notices("docker", VM, "pull", "busybox", timeout=600)
+    check("an image is downloaded, and it tells how far", code == 0 and seen[-1].get("percent") == 100, (code, out, seen))
+    code, out, seen = notices("docker", VM, "pull", "vm-e2e/nothere")
+    check("or why not", code == 1 and [n["event"] for n in seen][-1:] == ["error"], (code, out, seen))
+    folder = f"{LINUX_HOME}/shared/page"
+    write(f"{HOME}/shared/page/index.html", "page from Windows")
+    out = vm("run", VM, f"docker run -d --name web -p 18080:80 -v {folder}:/w busybox sh -c 'echo hello; exec httpd -f -h /w'")
+    check("docker works without sudo", out[0] == 0, out)
+    check("watch shows the container and its port", until(lambda: container().get("state") == "running" and container()["ports"] == [18080]), now)
+    page = lambda: run(["/mnt/c/Windows/System32/curl.exe", "-sS", "--max-time", "5", "http://localhost:18080/"]).stdout
+    check("a folder of Windows in a container, at localhost", until(lambda: page().strip() == b"page from Windows"), page())
+    vm("run", VM, "docker exec -d web timeout 15 sh -c 'while :; do :; done'")
+    check("one busy CPU of two is half of the load", until(lambda: 40 <= container().get("load", 0) <= 65), now)
+
+    logs = start("logs", "web")
+    threading.Thread(target=lambda: log.extend(logs.stdout), daemon=True).start()
+    check("the log of a container", until(lambda: log == [b"hello\n"]), log)
+    vm("run", VM, "docker restart -t 1 web")
+    check("goes on when it is started again", until(lambda: log == [b"hello\n"] * 2), log)
+    logs.stdin.close()
+    check("and ends with the program that asked", logs.wait(timeout=10) == 0)
+
+    code, out, err = vm("docker", VM, "off")
+    check("docker off", code == 0 and until(lambda: now.get("on") is False) and page() == b"", (code, out, err, now))
+    vm("docker", VM, "on")
+    check("the container is still there when it is on again", until(lambda: container().get("state") == "exited"), now)
+    vm("run", VM, "docker rm -f web; docker image rm busybox")
+    check("and gone when it is deleted", until(lambda: now.get("on") and not now["containers"] and not now["images"]), now)
+    watching.stdin.close()
+    check("watch ends with the program that asked too", watching.wait(timeout=10) == 0)
+    vm("docker", VM, "off")
+
+
 def main():
     code, out, err = vm("ls")
     check("ls works before anything exists", code == 0 and out.startswith("NAME") and "\n" not in out, (code, out, err))
@@ -1156,6 +1219,7 @@ def main():
 
     ports()
     watched()
+    docker()
     memory()
     out_of_memory()
     disk_full()

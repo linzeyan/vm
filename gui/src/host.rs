@@ -1,14 +1,18 @@
 //! vm.exe, which does the work. It is asked in threads, and the window hears of it by messages.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::Context;
 use serde_json::Value;
+
+use crate::docker::ToRun;
 
 /// What vm.exe calls a system, its name, and how many MB have to be downloaded for the first machine with it.
 pub const SYSTEMS: [(&str, &str, u32); 9] = [
@@ -26,6 +30,9 @@ pub const SYSTEMS: [(&str, &str, u32); 9] = [
 pub fn system_name(system: &str) -> &str {
     SYSTEMS.iter().find(|(id, ..)| *id == system).map_or(system, |(_, name, _)| name)
 }
+
+/// The one that vm.exe can set up Docker in.
+pub const DOCKER_SYSTEM: &str = SYSTEMS[0].0;
 
 /// In the place of the name of a machine, for what is done to vm.exe itself.
 pub const ITSELF: &str = "";
@@ -76,6 +83,8 @@ pub struct Machine {
     /// How much memory of Windows it has at the moment, in MB.
     pub held: u32,
     pub ports: Vec<Port>,
+    /// Whether the user switched Docker on.
+    pub docker: bool,
 }
 
 /// A port of a machine that Windows reaches at localhost.
@@ -113,6 +122,7 @@ pub fn read_machines(json: &str) -> Option<Vec<Machine>> {
             load: number("load").unwrap_or(0),
             held: number("heldMB").unwrap_or(0),
             ports: m["ports"].as_array().into_iter().flatten().map(read_port).collect::<Option<_>>()?,
+            docker: m["docker"].as_bool()?,
         })
     };
     list.as_array()?.iter().map(machine).collect()
@@ -126,6 +136,155 @@ fn read_port(p: &Value) -> Option<Port> {
         problem: p["problem"].as_str()?.into(),
         added: p["added"].as_bool()?,
     })
+}
+
+/// What Docker in a machine has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Docker {
+    /// Whether it answers.
+    pub on: bool,
+    pub containers: Vec<Container>,
+    pub images: Vec<Image>,
+    pub volumes: Vec<Volume>,
+    pub networks: Vec<Network>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Container {
+    pub id: String,
+    pub name: String,
+    /// Of Compose, and what the container is there. Empty without Compose.
+    pub project: String,
+    pub service: String,
+    pub image: String,
+    pub image_id: String,
+    /// Seconds since 1970.
+    pub created: u64,
+    /// As Docker calls it.
+    pub state: String,
+    pub exit: u32,
+    /// Of all CPUs of the machine together, in percent.
+    pub load: u32,
+    /// In MB.
+    pub held: u32,
+    /// Of the machine, that lead to the container.
+    pub ports: Vec<u16>,
+    pub volumes: Vec<String>,
+    pub networks: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Image {
+    pub id: String,
+    pub names: Vec<String>,
+    /// In MB.
+    pub size: u32,
+    pub created: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Volume {
+    pub name: String,
+    pub project: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Network {
+    pub name: String,
+    pub driver: String,
+    pub subnet: String,
+    pub project: String,
+}
+
+impl Container {
+    pub fn runs(&self) -> bool {
+        matches!(self.state.as_str(), "running" | "paused" | "restarting")
+    }
+}
+
+pub fn read_docker(json: &[u8]) -> Option<Docker> {
+    let json: Value = serde_json::from_slice(json).ok()?;
+    let text = |of: &Value, name: &str| of[name].as_str().map(String::from);
+    let number = |of: &Value, name: &str| of[name].as_u64();
+    let words = |of: &Value, name: &str| -> Option<Vec<String>> {
+        of[name].as_array()?.iter().map(|word| word.as_str().map(String::from)).collect()
+    };
+    let container = |c: &Value| {
+        let ports = c["ports"].as_array()?.iter().map(|port| u16::try_from(port.as_u64()?).ok());
+        Some(Container {
+            id: text(c, "id")?,
+            name: text(c, "name")?,
+            project: text(c, "project")?,
+            service: text(c, "service")?,
+            image: text(c, "image")?,
+            image_id: text(c, "imageID")?,
+            created: number(c, "created")?,
+            state: text(c, "state")?,
+            exit: number(c, "exitCode")? as u32,
+            load: number(c, "load")? as u32,
+            held: number(c, "heldMB")? as u32,
+            ports: ports.collect::<Option<_>>()?,
+            volumes: words(c, "volumes")?,
+            networks: words(c, "networks")?,
+        })
+    };
+    let image = |i: &Value| {
+        let created = i["created"].as_i64()?.max(0) as u64;
+        Some(Image { id: text(i, "id")?, names: words(i, "names")?, size: number(i, "mb")? as u32, created })
+    };
+    let volume = |v: &Value| Some(Volume { name: text(v, "name")?, project: text(v, "project")? });
+    let network = |n: &Value| {
+        let (name, driver) = (text(n, "name")?, text(n, "driver")?);
+        Some(Network { name, driver, subnet: text(n, "subnet")?, project: text(n, "project")? })
+    };
+    Some(Docker {
+        on: json["on"].as_bool()?,
+        containers: json["containers"].as_array()?.iter().map(container).collect::<Option<_>>()?,
+        images: json["images"].as_array()?.iter().map(image).collect::<Option<_>>()?,
+        volumes: json["volumes"].as_array()?.iter().map(volume).collect::<Option<_>>()?,
+        networks: json["networks"].as_array()?.iter().map(network).collect::<Option<_>>()?,
+    })
+}
+
+/// The last lines of something that can go on for ever.
+#[derive(Default)]
+pub struct Tail {
+    pub lines: VecDeque<String>,
+    bytes: usize,
+}
+
+impl Tail {
+    pub const LINES: usize = 5000;
+    const BYTES: usize = 4 << 20;
+
+    pub fn add(&mut self, line: &[u8]) {
+        let line = plain(&String::from_utf8_lossy(line)).trim_end_matches('\n').to_string();
+        self.bytes += line.len();
+        self.lines.push_back(line);
+        while self.lines.len() > Self::LINES || self.bytes > Self::BYTES {
+            self.bytes -= self.lines.pop_front().map_or(0, |line| line.len());
+        }
+    }
+}
+
+/// What a vm.exe says that goes on until this is dropped.
+pub struct Feed<T> {
+    pub seen: Arc<Mutex<T>>,
+    pub since: Instant,
+    /// With why, if vm.exe could not do it.
+    ended: Arc<OnceLock<Option<Notice>>>,
+    /// It ends with this.
+    _input: Option<ChildStdin>,
+}
+
+impl<T> Feed<T> {
+    pub fn ended(&self) -> bool {
+        self.ended.get().is_some()
+    }
+
+    pub fn failure(&self) -> Option<&Notice> {
+        self.ended.get()?.as_ref()
+    }
 }
 
 /// A line that vm.exe writes while it works.
@@ -151,6 +310,10 @@ impl Notice {
         Self { event: "error".into(), text: text.into(), ..Self::default() }
     }
 
+    fn begin(text: String) -> Self {
+        Self { event: "begin".into(), text, ..Self::default() }
+    }
+
     pub fn failed(&self) -> bool {
         self.event == "error"
     }
@@ -162,9 +325,11 @@ impl Notice {
     /// What to tell the user about it, if anything.
     pub fn say(&self, machine: &str) -> Option<String> {
         let first = self.text.lines().next().unwrap_or_default();
+        let first = first.strip_prefix("Error response from daemon: ").unwrap_or(first);
         Some(match (self.event.as_str(), self.code.as_str()) {
             ("downloading", "qemu") => "正在下載 QEMU…".into(),
             ("downloading", "vm") => "正在下載新版…".into(),
+            ("downloading", "docker") => "正在下載 Docker…".into(),
             ("downloading", system) => format!("正在下載 {}…", system_name(system)),
             ("starting", _) => "正在開機…".into(),
             ("hangs", _) => "開機卡住了，正在重新開機…".into(),
@@ -172,7 +337,9 @@ impl Notice {
             ("compacting", _) => "正在把沒在用的硬碟空間還給 Windows…".into(),
             ("waiting", _) => "別的 vm 指令正在用這台，等它做完…".into(),
             ("init", _) => "正在執行初始化腳本…".into(),
-            ("warning", _) => first.into(),
+            ("docker", _) => "正在安裝 Docker…".into(),
+            ("pulling", image) => format!("正在下載 {image}…"),
+            ("warning" | "begin", _) => first.into(),
             ("error", "memory") => "Windows 剩下的記憶體不夠。先關掉一些程式，或把這台的記憶體調小。".into(),
             ("error", "disk full") => "C 槽滿了，它先停住。清出空間後會自己繼續。".into(),
             ("error", "user") => "Linux 自己已經有這個使用者名稱，請換一個。".into(),
@@ -183,14 +350,28 @@ impl Notice {
             ("error", "qemu") => format!("QEMU 沒有準備好：{first}"),
             ("error", "download") => format!("下載 Linux 失敗：{first}"),
             ("error", "init") => "初始化腳本失敗。虛擬機還在，看過記錄、改好腳本後可以重跑。".into(),
+            ("error", "docker") => "Docker 沒有設定好。看過記錄後可以再試一次。".into(),
             ("error", "interrupted") => "還沒開好就被關掉了。".into(),
             ("error", "still on") => "過了 90 秒還沒關機，可以改用「強制關機」。".into(),
             ("error", "lost") => "連線斷了，它可能已經關機。".into(),
             ("error", "off") => "這台沒有開機。".into(),
-            ("error", _) => first.into(),
+            ("error", _) => explain(first).unwrap_or_else(|| first.into()),
             _ => return None,
         })
     }
+}
+
+/// The failures of Docker that a user can do something about.
+fn explain(failure: &str) -> Option<String> {
+    if failure.contains("port is already allocated") || failure.contains("address already in use") {
+        let port: String = failure.split_once("0.0.0.0:")?.1.chars().take_while(char::is_ascii_digit).collect();
+        return Some(format!("虛擬機裡已經有程式在用 {port}，請換一個連接埠。"));
+    }
+    if failure == "configured logging driver does not support reading" {
+        return Some("這個容器的記錄不是由 Docker 保存，在這裡看不到。".into());
+    }
+    let image = failure.strip_prefix("pull access denied for ")?.split(',').next()?;
+    Some(format!("沒有 {image} 這個映像檔，或是要先在終端機執行 docker login。"))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -218,6 +399,23 @@ pub enum Work {
     Qemu(String),
     Update,
     Updates(bool),
+    /// Switch Docker on or off.
+    Docker(bool),
+    Pull(String),
+    /// A new container.
+    Run(ToRun),
+    Order(Order),
+}
+
+/// A command in the machine.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Order {
+    /// What it is about, for when it fails.
+    pub what: String,
+    /// What to say until it is done.
+    pub begin: String,
+    /// One is for the shell of the machine as it is, several are words.
+    pub args: Vec<String>,
 }
 
 /// A machine that is not there yet.
@@ -256,12 +454,16 @@ impl Work {
             Self::Qemu(path) => words(&["qemu", path]),
             Self::Update => words(&["update"]),
             Self::Updates(on) => words(&["update", if *on { "on" } else { "off" }]),
+            Self::Docker(on) => words(&["docker", machine, if *on { "on" } else { "off" }]),
+            Self::Pull(image) => words(&["docker", machine, "pull", image]),
+            Self::Run(container) => words(&["run", machine, "sh", "-c", &container.command()]),
+            Self::Order(order) => words(&["run", machine]).into_iter().chain(order.args.clone()).collect(),
         }
     }
 
     /// What to say until vm.exe says something.
-    pub fn begin(&self) -> &'static str {
-        match self {
+    pub fn begin(&self) -> String {
+        let text = match self {
             Self::New(_) => "正在建立…",
             Self::Start => "正在開機…",
             Self::Stop => "正在關機…",
@@ -273,12 +475,27 @@ impl Work {
             Self::Qemu(_) => "正在準備 QEMU…",
             Self::Update => "正在檢查更新…",
             Self::Updates(_) => "正在儲存…",
+            Self::Docker(true) => "正在啟用 Docker…",
+            Self::Docker(false) => "正在停用 Docker…",
+            Self::Pull(image) => return format!("正在下載 {image}…"),
+            Self::Run(container) => return format!("正在啟動 {}…", container.known_as()),
+            Self::Order(order) => return order.begin.clone(),
+        };
+        text.into()
+    }
+
+    /// The thing in the machine that this is about, if there is one.
+    pub fn about(&self) -> Option<&str> {
+        match self {
+            Self::Run(container) => Some(container.known_as()),
+            Self::Order(order) => Some(&order.what),
+            _ => None,
         }
     }
 
     /// Whether this needs QEMU.
     pub fn runs(&self) -> bool {
-        matches!(self, Self::New(_) | Self::Start | Self::Init(_))
+        matches!(self, Self::New(_) | Self::Start | Self::Init(_) | Self::Docker(_))
     }
 }
 
@@ -330,7 +547,7 @@ impl Host {
             return Some(format!("找不到 {}。它要和 vm-gui.exe 放在同一個資料夾。", self.program.display()));
         }
         let mut watch = self.command(&["watch".into()]);
-        let child = watch.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+        let child = spawn(watch.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()));
         let mut child = match child {
             Ok(child) => child,
             Err(why) => return Some(format!("無法執行 {}：{why}", self.program.display())),
@@ -361,8 +578,9 @@ impl Host {
 
     fn about(&self) -> Option<About> {
         let ask = |what: &str| -> Option<Value> {
-            let out = self.command(&[what.into()]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-            serde_json::from_slice(&out.stdout).ok()
+            let mut command = self.command(&[what.into()]);
+            let child = spawn(command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()));
+            serde_json::from_slice(&child.ok()?.wait_with_output().ok()?.stdout).ok()
         };
         let version = ask("version")?;
         Some(About {
@@ -372,27 +590,92 @@ impl Host {
         })
     }
 
-    /// Does one thing after the other with a machine, until one fails.
-    pub fn work(&self, machine: &str, all: Vec<Work>) {
-        let (host, machine) = (self.clone(), machine.to_string());
+    /// Does one thing after the other with a machine, until one fails. `job` is its name, or that, "/" and what it is about.
+    pub fn work(&self, job: &str, all: Vec<Work>) {
+        let (host, job) = (self.clone(), job.to_string());
         thread::spawn(move || {
-            let done = all.iter().try_for_each(|work| {
-                host.ask(&work.args(&machine), |notice| {
-                    host.tell(Message::Working(machine.clone(), notice));
+            let machine = job.split('/').next().unwrap_or_default();
+            let done = all.iter().enumerate().try_for_each(|(number, work)| {
+                if number > 0 {
+                    host.tell(Message::Working(job.clone(), Notice::begin(work.begin())));
+                }
+                host.ask(&work.args(machine), |notice| {
+                    host.tell(Message::Working(job.clone(), notice));
                 })
             });
-            host.tell(Message::Done(machine, done));
+            host.tell(Message::Done(job, done));
         });
     }
 
+    pub fn watch_docker(&self, machine: &str) -> Feed<Option<Arc<Docker>>> {
+        self.feed(&["docker", machine, "watch"], u64::MAX, |seen, line| *seen = read_docker(line).map(Arc::new))
+    }
+
+    pub fn follow_logs(&self, machine: &str, containers: &[String]) -> Feed<Tail> {
+        let args = ["docker", machine, "logs"].into_iter().chain(containers.iter().map(String::as_str));
+        self.feed(&args.collect::<Vec<_>>(), 64 << 10, Tail::add)
+    }
+
+    /// What a command in the machine prints.
+    pub fn answer(&self, machine: &str, command: &[&str]) -> Feed<Vec<u8>> {
+        self.feed(&[&["run", machine], command].concat(), u64::MAX, |all: &mut Vec<u8>, line| all.extend(line))
+    }
+
+    /// A line that is longer than `longest` comes in pieces.
+    fn feed<T: Default + Send + 'static>(
+        &self,
+        args: &[&str],
+        longest: u64,
+        take: impl Fn(&mut T, &[u8]) + Send + 'static,
+    ) -> Feed<T> {
+        let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+        let mut command = self.command(&args);
+        let child = spawn(command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()));
+        let (seen, ended) = (Arc::new(Mutex::new(T::default())), Arc::new(OnceLock::new()));
+        let mut feed = Feed { seen: seen.clone(), since: Instant::now(), ended: ended.clone(), _input: None };
+        let mut child = match child {
+            Ok(child) => child,
+            Err(why) => {
+                let _ = ended.set(Some(Notice::error(why.to_string())));
+                return feed;
+            }
+        };
+        feed._input = child.stdin.take();
+        let egui = self.egui.clone();
+        thread::spawn(move || {
+            let mut from = child.stdout.take().map(BufReader::new);
+            let mut line = Vec::new();
+            while let Some(from) = &mut from
+                && from.take(longest).read_until(b'\n', &mut line).is_ok_and(|length| length > 0)
+            {
+                take(&mut seen.lock().expect("no thread panics"), &line);
+                line.clear();
+                egui.request_repaint_after(Duration::from_millis(100));
+            }
+            let mut said = String::new();
+            let _ = child.stderr.take().map(|mut from| from.read_to_string(&mut said));
+            let _ = child.wait();
+            let _ = ended.set(said.lines().map(Notice::read).find(Notice::failed));
+            egui.request_repaint();
+        });
+        feed
+    }
+
     fn ask(&self, args: &[String], hear: impl Fn(Notice)) -> Result<(), Notice> {
-        let child = self.command(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
+        let mut command = self.command(args);
+        let child = spawn(command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()));
         let mut child = child.map_err(|why| Notice::error(format!("無法執行 {}：{why}", self.program.display())))?;
         let mut failure = None;
         for line in child.stderr.take().into_iter().flat_map(|from| BufReader::new(from).lines()).map_while(Result::ok)
         {
             match Notice::read(&line) {
-                notice if notice.failed() => failure = Some(notice),
+                notice if notice.failed() => {
+                    // Other programs than vm.exe explain what failed in their first line, not in the last.
+                    let ours = line.starts_with('{');
+                    if ours || failure.is_none() && !notice.text.is_empty() {
+                        failure = Some(notice);
+                    }
+                }
                 notice => hear(notice),
             }
         }
@@ -410,6 +693,13 @@ fn last_error(from: impl BufRead) -> Option<Notice> {
 fn end(mut child: Child) {
     drop(child.stdin.take());
     let _ = child.wait();
+}
+
+/// On a Mac, where only the tests run, a program would get the pipes of another one that starts at the same moment.
+fn spawn(command: &mut Command) -> std::io::Result<Child> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = cfg!(target_os = "macos").then(|| ONE.lock());
+    command.spawn()
 }
 
 /// A program without a console window.
@@ -433,18 +723,25 @@ pub fn open_as_text(file: &Path) {
     let _ = quiet(Path::new("notepad.exe")).arg(file).spawn();
 }
 
-/// Opens a console with a shell in the machine. The console stays when that fails, to show why.
-pub fn open_shell(program: &Path, machine: &str) -> std::io::Result<()> {
+/// Opens a console with a shell in the machine, or in a container of it. The console stays when that fails, to show why.
+pub fn open_shell(program: &Path, machine: &str, container: Option<&Container>) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let line = format!("/c \"title {machine} & \"{}\" shell {machine} || pause\"", program.display());
+        let (title, command) = match container {
+            Some(its) => (
+                &*its.name,
+                format!(" docker exec -it {} sh -c \"command -v bash >/dev/null && exec bash; exec sh\"", its.id),
+            ),
+            None => (machine, String::new()),
+        };
+        let line = format!("/c \"title {title} & \"{}\" shell {machine}{command} || pause\"", program.display());
         let mut command = Command::new("cmd.exe");
         command.raw_arg(line).creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE);
         command.spawn()?;
     }
     #[cfg(not(windows))]
-    let _ = (program, machine);
+    let _ = (program, machine, container);
     Ok(())
 }
 
@@ -593,4 +890,9 @@ pub fn plain(text: &str) -> String {
         }
     }
     out
+}
+
+/// Words for a shell in the machine that takes them as they are.
+pub fn quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
 }

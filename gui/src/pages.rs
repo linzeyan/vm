@@ -1,12 +1,12 @@
 //! The pages at the right.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Align, Label, Layout, RichText, Slider, TextWrapMode, Ui, vec2};
 
 use crate::app::{App, Page, Pick, Question, SHOWN, Sample, Tab, USER};
-use crate::host::{self, ITSELF, Machine, Port, Power, SYSTEMS, Size, Work};
+use crate::host::{self, DOCKER_SYSTEM, ITSELF, Machine, Port, Power, SYSTEMS, Size, Work};
 use crate::look::{
     self, GAP, Kind, button, button_with, card, choice, dim, field, graph, icon, icon_button, line, look, meter, page,
     row, switch, tile, title,
@@ -19,8 +19,10 @@ const LARGEST_DISK: u32 = 1000;
 /// How many MB of QEMU have to be downloaded.
 const QEMU: u32 = 48;
 
+pub const NO_LOG: &str = "還沒有記錄。";
+
 /// How high the graphs of the overview are.
-const GRAPH: f32 = 40.0;
+pub const GRAPH: f32 = 40.0;
 
 /// The log that is shown.
 #[derive(Default)]
@@ -38,18 +40,25 @@ pub struct Log {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kept {
     Init,
+    Docker,
     Boot,
     Helper,
     Qemu,
 }
 
-const KEPT: [(Kept, &str); 4] =
-    [(Kept::Init, "初始化腳本"), (Kept::Boot, "開機"), (Kept::Helper, "背景程式"), (Kept::Qemu, "QEMU")];
+const KEPT: [(Kept, &str); 5] = [
+    (Kept::Init, "初始化腳本"),
+    (Kept::Docker, "Docker 安裝"),
+    (Kept::Boot, "開機"),
+    (Kept::Helper, "背景程式"),
+    (Kept::Qemu, "QEMU"),
+];
 
 impl Kept {
     fn file(self) -> &'static str {
         match self {
             Self::Init => "init.log",
+            Self::Docker => "docker.log",
             Self::Boot => "serial.log",
             Self::Helper => "helper.log",
             Self::Qemu => "qemu.log",
@@ -114,9 +123,43 @@ pub fn user_problem(name: &str) -> Option<&'static str> {
     (!right).then_some("只能用小寫英文、數字、「_」和「-」，最多 32 個字，開頭要是英文或「_」。")
 }
 
-fn problem(ui: &mut Ui, text: &str) {
+pub fn problem(ui: &mut Ui, text: &str) {
     let color = look(ui).bad;
     ui.add(Label::new(RichText::new(text).color(color).size(12.5)).wrap());
+}
+
+/// `none` is what to say instead of no lines.
+pub fn log_text<'a>(ui: &mut Ui, id: impl std::hash::Hash, none: &str, count: usize, line: impl Fn(usize) -> &'a str) {
+    let colors = look(ui);
+    let frame = egui::Frame::new()
+        .fill(colors.card)
+        .stroke(egui::Stroke::new(1.0_f32, colors.line))
+        .corner_radius(10)
+        .inner_margin(12);
+    frame.show(ui, |ui| {
+        ui.set_min_size(ui.available_size());
+        if count == 0 {
+            dim(ui, none);
+            return;
+        }
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let height = ui.text_style_height(&egui::TextStyle::Monospace) + 2.0;
+        let area = egui::ScrollArea::both().id_salt(id).auto_shrink(false).stick_to_bottom(true);
+        area.show_rows(ui, height, count, |ui, shown| {
+            for number in shown {
+                let text = RichText::new(line(number)).monospace().line_height(Some(height));
+                ui.add(Label::new(text).wrap_mode(TextWrapMode::Extend).selectable(true));
+            }
+        });
+    });
+}
+
+/// For a graph of the last minutes, up to now.
+pub fn points(samples: &[Sample], value: fn(&Sample) -> u32, most: u32) -> Vec<(f32, f32)> {
+    let place = |at: Instant| 1.0 - at.elapsed().as_secs_f32() / SHOWN.as_secs_f32();
+    let points = samples.iter().map(|sample| (place(sample.at), value(sample) as f32 / most.max(1) as f32));
+    let now = samples.last().map(|sample| (1.0, value(sample) as f32 / most.max(1) as f32));
+    points.chain(now).collect()
 }
 
 impl App {
@@ -140,7 +183,7 @@ impl App {
     }
 
     /// What is being done with a machine or with vm.exe itself, and what went wrong the last time.
-    fn news(&mut self, ui: &mut Ui, name: &str) {
+    pub fn news(&mut self, ui: &mut Ui, name: &str) {
         let colors = look(ui);
         if let Some(job) = self.jobs.get(name) {
             card(ui, |ui| {
@@ -160,11 +203,15 @@ impl App {
                         if job.all.len() == 1 { "可以關掉這個視窗，它會自己做完。" } else { "" };
                     dim(ui, format!("下載、建立、開機{script}。{close}"));
                 }
+                if job.all == [Work::Docker(true)] {
+                    dim(ui, "可以關掉這個視窗，它會自己做完。");
+                }
             });
             ui.add_space(GAP);
         }
         let Some(failure) = self.failures.get(name) else { return };
-        let (mut again, mut close, mut read) = (false, false, false);
+        let (mut again, mut change, mut close, mut read) = (false, None, false, false);
+        let failure_is_of_docker = failure.code == "docker";
         card(ui, |ui| {
             let color = if failure.again.is_empty() { colors.warn } else { colors.bad };
             ui.add(Label::new(RichText::new(&failure.text).color(color)).wrap());
@@ -172,7 +219,12 @@ impl App {
                 if !failure.again.is_empty() {
                     again = button(ui, Kind::Plain, "再試一次").clicked();
                 }
-                if failure.code == "init" {
+                if let Some(Work::Run(container)) = failure.again.last()
+                    && button(ui, Kind::Plain, "修改").clicked()
+                {
+                    change = Some(container.clone());
+                }
+                if failure.code == "init" || failure.code == "docker" {
                     read = button(ui, Kind::Plain, "看記錄").clicked();
                 }
                 close = button(ui, Kind::Quiet, "知道了").clicked();
@@ -182,11 +234,16 @@ impl App {
         if again && let Some(failure) = self.failures.remove(name) {
             self.start_all(name, failure.again);
         }
+        if let Some(container) = change {
+            self.to_run = container;
+            self.page = Page::Run;
+            close = true;
+        }
         if close {
             self.failures.remove(name);
         }
         if read {
-            self.log.kind = Some(Kept::Init);
+            self.log.kind = Some(if failure_is_of_docker { Kept::Docker } else { Kept::Init });
             self.page = Page::Machine(name.into(), Tab::Logs);
         }
     }
@@ -194,12 +251,7 @@ impl App {
     fn overview(&mut self, ui: &mut Ui, machine: &Machine) {
         let (colors, on) = (look(ui), machine.power != Power::Off);
         let samples: Vec<Sample> = self.samples.get(&machine.name).into_iter().flatten().copied().collect();
-        let line_of = |value: fn(&Sample) -> u32, most: u32| -> Vec<(f32, f32)> {
-            let place = |at: Instant| 1.0 - at.elapsed().as_secs_f32() / SHOWN.as_secs_f32();
-            let points = samples.iter().map(|sample| (place(sample.at), value(sample) as f32 / most.max(1) as f32));
-            let now = samples.last().map(|sample| (1.0, value(sample) as f32 / most.max(1) as f32));
-            points.chain(now).collect()
-        };
+        let line_of = |value: fn(&Sample) -> u32, most: u32| points(&samples, value, most);
         let Size { cpus, memory, disk } = machine.size;
         ui.columns(3, |columns| {
             let [first, second, third] = columns else { return };
@@ -261,11 +313,7 @@ impl App {
         line(ui);
         let ssh = format!("ssh vm-{}", machine.name);
         row(ui, "SSH", &ssh, |ui| {
-            let copied = self.copied.as_ref().is_some_and(|(what, at)| *what == ssh && at.elapsed().as_secs() < 2);
-            if button_with(ui, Kind::Plain, icon::COPY, if copied { "已複製" } else { "複製指令" }).clicked() {
-                ui.copy_text(ssh.clone());
-                self.copied = Some((ssh.clone(), Instant::now()));
-            }
+            self.copy_button(ui, &ssh);
         });
         if let Some(editor) = &self.editor {
             line(ui);
@@ -368,34 +416,17 @@ impl App {
                 });
             });
             self.log.follow(file(kind));
-            self.log_text(ui, &file(kind));
+            log_text(ui, file(kind), NO_LOG, self.log.lines.len(), |number| self.log.line(number));
         });
         ui.request_repaint_after(Duration::from_secs(1));
     }
 
-    fn log_text(&mut self, ui: &mut Ui, file: &Path) {
-        let colors = look(ui);
-        let frame = egui::Frame::new()
-            .fill(colors.card)
-            .stroke(egui::Stroke::new(1.0_f32, colors.line))
-            .corner_radius(10)
-            .inner_margin(12);
-        frame.show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
-            if self.log.lines.is_empty() {
-                dim(ui, "還沒有記錄。");
-                return;
-            }
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let height = ui.text_style_height(&egui::TextStyle::Monospace) + 2.0;
-            let area = egui::ScrollArea::both().id_salt(file).auto_shrink(false).stick_to_bottom(true);
-            area.show_rows(ui, height, self.log.lines.len(), |ui, shown| {
-                for number in shown {
-                    let text = RichText::new(self.log.line(number)).monospace().line_height(Some(height));
-                    ui.add(Label::new(text).wrap_mode(TextWrapMode::Extend).selectable(true));
-                }
-            });
-        });
+    pub fn copy_button(&mut self, ui: &mut Ui, what: &str) {
+        let copied = self.copied.as_ref().is_some_and(|(text, at)| text == what && at.elapsed().as_secs() < 2);
+        if button_with(ui, Kind::Plain, icon::COPY, if copied { "已複製" } else { "複製指令" }).clicked() {
+            ui.copy_text(what.into());
+            self.copied = Some((what.into(), Instant::now()));
+        }
     }
 
     fn machine_settings(&mut self, ui: &mut Ui, machine: &Machine) {
@@ -454,6 +485,11 @@ impl App {
                 });
             });
         });
+
+        if machine.system == DOCKER_SYSTEM {
+            title(ui, "Docker");
+            card(ui, |ui| self.docker_switch(ui, machine, busy));
+        }
 
         title(ui, "刪除");
         card(ui, |ui| {
@@ -628,13 +664,13 @@ impl App {
     }
 }
 
-fn heading(ui: &mut Ui, text: &str) {
+pub fn heading(ui: &mut Ui, text: &str) {
     let margin = egui::Margin { left: 28, right: 28, top: 20, bottom: 0 };
     egui::Frame::new().inner_margin(margin).show(ui, |ui| ui.heading(text));
 }
 
 /// A name, a big number, and what it is compared with.
-fn figure(ui: &mut Ui, name: &str, value: &str, about: &str) {
+pub fn figure(ui: &mut Ui, name: &str, value: &str, about: &str) {
     ui.allocate_ui_with_layout(vec2(ui.available_width(), 20.0), Layout::left_to_right(Align::Center), |ui| {
         dim(ui, name);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| dim(ui, about));
