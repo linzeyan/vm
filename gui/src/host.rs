@@ -1,6 +1,7 @@
 //! vm.exe, which does the work. It is asked in threads, and the window hears of it by messages.
 
 use std::collections::VecDeque;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -31,15 +32,14 @@ pub fn system_name(system: &str) -> &str {
     SYSTEMS.iter().find(|(id, ..)| *id == system).map_or(system, |(_, name, _)| name)
 }
 
-/// The one that vm.exe can set up Docker in.
-pub const DOCKER_SYSTEM: &str = SYSTEMS[0].0;
-
 /// In the place of the name of a machine, for what is done to vm.exe itself.
 pub const ITSELF: &str = "";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Power {
     Off,
+    /// It is on but does not let anybody in yet.
+    Starting,
     On,
     /// It waits until Windows has space on its disk.
     Full,
@@ -85,6 +85,8 @@ pub struct Machine {
     pub ports: Vec<Port>,
     /// Whether the user switched Docker on.
     pub docker: bool,
+    /// Whether names like web.localhost lead to its containers.
+    pub names: bool,
 }
 
 /// A port of a machine that Windows reaches at localhost.
@@ -108,7 +110,8 @@ pub fn read_machines(json: &str) -> Option<Vec<Machine>> {
             system: text("system")?,
             power: match m["state"].as_str()? {
                 "stopped" => Power::Off,
-                "running" => Power::On,
+                "running" if m["ready"].as_bool()? => Power::On,
+                "running" => Power::Starting,
                 _ => Power::Full,
             },
             size: Size { cpus: number("cpus")?, memory: number("memoryMB")?, disk: number("diskGB")? },
@@ -123,6 +126,7 @@ pub fn read_machines(json: &str) -> Option<Vec<Machine>> {
             held: number("heldMB").unwrap_or(0),
             ports: m["ports"].as_array().into_iter().flatten().map(read_port).collect::<Option<_>>()?,
             docker: m["docker"].as_bool()?,
+            names: m["names"] == true,
         })
     };
     list.as_array()?.iter().map(machine).collect()
@@ -171,6 +175,8 @@ pub struct Container {
     pub ports: Vec<u16>,
     pub volumes: Vec<String>,
     pub networks: Vec<String>,
+    /// Like web.localhost, or nothing if it seems to have no web page.
+    pub address: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -226,6 +232,7 @@ pub fn read_docker(json: &[u8]) -> Option<Docker> {
             ports: ports.collect::<Option<_>>()?,
             volumes: words(c, "volumes")?,
             networks: words(c, "networks")?,
+            address: text(c, "address")?,
         })
     };
     let image = |i: &Value| {
@@ -244,6 +251,82 @@ pub fn read_docker(json: &[u8]) -> Option<Docker> {
         volumes: json["volumes"].as_array()?.iter().map(volume).collect::<Option<_>>()?,
         networks: json["networks"].as_array()?.iter().map(network).collect::<Option<_>>()?,
     })
+}
+
+/// What is at a path in a container.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Inside {
+    Folder(Vec<Entry>),
+    /// Without lines it is something else than text.
+    File {
+        bytes: u64,
+        lines: Option<Vec<String>>,
+        cut: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    /// "folder", "file" or "other".
+    pub kind: String,
+    /// Where a link leads.
+    pub to: String,
+    pub bytes: u64,
+    /// Seconds since 1970.
+    pub changed: u64,
+}
+
+pub fn read_inside(json: &[u8]) -> Option<Inside> {
+    let json: Value = serde_json::from_slice(json).ok()?;
+    if !json["folder"].as_bool()? {
+        let (bytes, text) = (json["bytes"].as_u64()?, json["text"].as_str());
+        let cut = text.is_some_and(|text| (text.len() as u64) < bytes);
+        let lines = text.map(|text| plain(text).lines().map(String::from).collect());
+        return Some(Inside::File { bytes, lines, cut });
+    }
+    let entry = |e: &Value| {
+        let text = |name: &str| e[name].as_str().map(String::from);
+        Some(Entry {
+            name: text("name")?,
+            kind: text("kind")?,
+            to: text("to")?,
+            bytes: e["bytes"].as_u64()?,
+            changed: e["changed"].as_i64()?.max(0) as u64,
+        })
+    };
+    json["entries"].as_array()?.iter().map(entry).collect::<Option<_>>().map(Inside::Folder)
+}
+
+/// What Docker remembers of making an image.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Build {
+    pub id: String,
+    pub name: String,
+    /// As buildx calls it: Running, Completed, Error or Canceled.
+    pub state: String,
+    pub begin: String,
+    pub end: String,
+    pub steps: u64,
+    /// How many of the steps were done before.
+    pub cached: u64,
+}
+
+pub fn read_builds(lines: &[u8]) -> Vec<Build> {
+    let build = |line: &[u8]| {
+        let its: Value = serde_json::from_slice(line).ok()?;
+        let text = |name: &str| its[name].as_str().unwrap_or_default().to_string();
+        Some(Build {
+            id: text("ref").rsplit('/').next().filter(|id| !id.is_empty())?.into(),
+            name: text("name"),
+            state: text("status"),
+            begin: text("created_at"),
+            end: text("completed_at"),
+            steps: its["total_steps"].as_u64().unwrap_or(0),
+            cached: its["cached_steps"].as_u64().unwrap_or(0),
+        })
+    };
+    lines.split(|byte| *byte == b'\n').filter_map(build).collect()
 }
 
 /// The last lines of something that can go on for ever.
@@ -352,7 +435,7 @@ impl Notice {
             ("error", "init") => "初始化腳本失敗。虛擬機還在，看過記錄、改好腳本後可以重跑。".into(),
             ("error", "docker") => "Docker 沒有設定好。看過記錄後可以再試一次。".into(),
             ("error", "interrupted") => "還沒開好就被關掉了。".into(),
-            ("error", "still on") => "過了 90 秒還沒關機，可以改用「強制關機」。".into(),
+            ("error", "still on") => "等了很久還沒關機，可以改用「強制關機」。".into(),
             ("error", "lost") => "連線斷了，它可能已經關機。".into(),
             ("error", "off") => "這台沒有開機。".into(),
             ("error", _) => explain(first).unwrap_or_else(|| first.into()),
@@ -416,6 +499,15 @@ pub struct Order {
     pub begin: String,
     /// One is for the shell of the machine as it is, several are words.
     pub args: Vec<String>,
+    pub file: Option<Through>,
+}
+
+/// A file on Windows that a command in the machine reads or writes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Through {
+    From(PathBuf),
+    /// It is only there once all of it is.
+    To(PathBuf),
 }
 
 /// A machine that is not there yet.
@@ -599,7 +691,8 @@ impl Host {
                 if number > 0 {
                     host.tell(Message::Working(job.clone(), Notice::begin(work.begin())));
                 }
-                host.ask(&work.args(machine), |notice| {
+                let file = if let Work::Order(order) = work { order.file.as_ref() } else { None };
+                host.ask(&work.args(machine), file, |notice| {
                     host.tell(Message::Working(job.clone(), notice));
                 })
             });
@@ -619,6 +712,16 @@ impl Host {
     /// What a command in the machine prints.
     pub fn answer(&self, machine: &str, command: &[&str]) -> Feed<Vec<u8>> {
         self.feed(&[&["run", machine], command].concat(), u64::MAX, |all: &mut Vec<u8>, line| all.extend(line))
+    }
+
+    pub fn look_inside(&self, machine: &str, container: &str, path: &str) -> Feed<Vec<u8>> {
+        self.feed(&["docker", machine, "files", container, path], u64::MAX, |all: &mut Vec<u8>, line| all.extend(line))
+    }
+
+    /// buildx writes the log where others write errors.
+    pub fn log_of_build(&self, machine: &str, id: &str) -> Feed<Tail> {
+        let command = format!("docker buildx history logs --progress plain {} 2>&1", quote(id));
+        self.feed(&["run", machine, &command], 64 << 10, Tail::add)
     }
 
     /// A line that is longer than `longest` comes in pieces.
@@ -661,9 +764,28 @@ impl Host {
         feed
     }
 
-    fn ask(&self, args: &[String], hear: impl Fn(Notice)) -> Result<(), Notice> {
+    fn ask(&self, args: &[String], file: Option<&Through>, hear: impl Fn(Notice)) -> Result<(), Notice> {
+        let wrong = |path: &Path, why: std::io::Error| Notice::error(format!("{}：{why}", path.display()));
+        let (mut from, mut to) = (Stdio::null(), Stdio::null());
+        match file {
+            None => {}
+            Some(Through::From(path)) => from = File::open(path).map_err(|why| wrong(path, why))?.into(),
+            Some(Through::To(path)) => to = File::create(part(path)).map_err(|why| wrong(path, why))?.into(),
+        }
+        let done = self.ask_with(args, from, to, hear);
+        if let Some(Through::To(path)) = file {
+            let kept = done.is_ok().then(|| fs::rename(part(path), path).map_err(|why| wrong(path, why)));
+            if !matches!(kept, Some(Ok(()))) {
+                let _ = fs::remove_file(part(path));
+            }
+            return done.and(kept.unwrap_or(Ok(())));
+        }
+        done
+    }
+
+    fn ask_with(&self, args: &[String], from: Stdio, to: Stdio, hear: impl Fn(Notice)) -> Result<(), Notice> {
         let mut command = self.command(args);
-        let child = spawn(command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()));
+        let child = spawn(command.stdin(from).stdout(to).stderr(Stdio::piped()));
         let mut child = child.map_err(|why| Notice::error(format!("無法執行 {}：{why}", self.program.display())))?;
         let mut failure = None;
         for line in child.stderr.take().into_iter().flat_map(|from| BufReader::new(from).lines()).map_while(Result::ok)
@@ -684,6 +806,10 @@ impl Host {
             _ => Err(failure.unwrap_or_else(|| Notice::error("vm.exe 沒有做完。"))),
         }
     }
+}
+
+fn part(path: &Path) -> PathBuf {
+    path.with_added_extension("part")
 }
 
 fn last_error(from: impl BufRead) -> Option<Notice> {
@@ -847,7 +973,7 @@ pub fn all_memory() -> u32 {
 pub fn read_log(file: &Path) -> std::io::Result<String> {
     use std::io::{Seek, SeekFrom};
     const MOST: u64 = 1 << 20;
-    let mut file = std::fs::File::open(file)?;
+    let mut file = File::open(file)?;
     let length = file.metadata()?.len();
     file.seek(SeekFrom::Start(length.saturating_sub(MOST)))?;
     let mut bytes = Vec::new();

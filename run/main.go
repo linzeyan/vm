@@ -35,6 +35,11 @@ func main() {
 	case interop.Watch:
 		watch()
 		return
+	case interop.ShowFiles:
+		if err := showFiles(os.Args[2], os.Args[3]); err != nil {
+			fail(err)
+		}
+		return
 	case interop.Install:
 		if err := install(); err != nil {
 			fail(err)

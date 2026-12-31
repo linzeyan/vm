@@ -31,6 +31,7 @@ type forwarding struct {
 	Added   bool   `json:"added"` // by the user, only for programs that ask
 
 	listeners []net.Listener
+	byName    *byName // if it is not nil, it leads the connections
 }
 
 const portsFile = "ports.json"
@@ -55,17 +56,20 @@ func listeningPorts(report string) map[int]int {
 // forwardPorts makes every port of the machine available at localhost on Windows, until the connection ends.
 func (m *Machine) forwardPorts(client *ssh.Client) error {
 	os.Remove(m.path(portsFile))
+	os.Remove(m.path(namesFile))
 	report, err := ask(client, reportPorts)
 	if err != nil {
 		return err
 	}
+	const http = 80
 	open := map[int]*forwarding{}
 	defer func() {
 		for _, f := range open {
 			f.close()
 		}
 	}()
-	byHand := m.Ports
+	byHand, docker := m.Ports, m.Docker
+	var names *byName
 	for changed := true; ; waitASecond() {
 		asked := time.Now()
 		answer, err := report("")
@@ -74,13 +78,30 @@ func (m *Machine) forwardPorts(client *ssh.Client) error {
 		}
 		logPause("the machine", time.Since(asked))
 		if now, err := openMachine(m.Name); err == nil {
-			byHand = now.Ports
+			byHand, docker = now.Ports, now.Docker
 		}
 		want := listeningPorts(answer)
 		maps.Copy(want, byHand)
+		if docker && names == nil {
+			its, end, err := m.byName(client, !m.Docker)
+			if err != nil {
+				return err
+			}
+			defer end.Close()
+			names = its
+		}
+		if _, ok := want[http]; docker && !ok {
+			want[http] = 0
+		}
+		namesOf := func(port int) *byName {
+			if docker && port == http {
+				return names
+			}
+			return nil
+		}
 
 		for port, f := range open {
-			if want[port] != f.Machine {
+			if target, ok := want[port]; !ok || target != f.Machine || f.byName != namesOf(port) {
 				f.close()
 				delete(open, port)
 				changed = true
@@ -91,13 +112,22 @@ func (m *Machine) forwardPorts(client *ssh.Client) error {
 			if old != nil && old.Problem == "" {
 				continue
 			}
-			open[port] = forward(client, port, target)
+			open[port] = forward(client, port, target, namesOf(port))
 			changed = changed || old == nil || old.Problem != open[port].Problem
 		}
 		if !changed {
 			continue
 		}
+		if f := open[http]; f != nil && f.byName != nil && f.Problem == "" {
+			err = os.WriteFile(m.path(namesFile), nil, 0o600)
+		} else if err = os.Remove(m.path(namesFile)); errors.Is(err, os.ErrNotExist) {
+			err = nil
+		}
+		if err != nil {
+			return err
+		}
 		all := slices.SortedFunc(maps.Values(open), func(a, b *forwarding) int { return cmp.Compare(a.Windows, b.Windows) })
+		all = slices.DeleteFunc(all, func(f *forwarding) bool { return f.Machine == 0 }) // only for names
 		b, err := json.Marshal(all)
 		if err != nil {
 			return err
@@ -122,8 +152,8 @@ func logPause(who string, d time.Duration) {
 	}
 }
 
-func forward(client *ssh.Client, port, target int) *forwarding {
-	f := &forwarding{Windows: port, Machine: target}
+func forward(client *ssh.Client, port, target int, names *byName) *forwarding {
+	f := &forwarding{Windows: port, Machine: target, byName: names}
 	err := portUnused(port)
 	for _, host := range []string{"127.0.0.1", "::1"} {
 		if err != nil {
@@ -144,7 +174,11 @@ func forward(client *ssh.Client, port, target int) *forwarding {
 				if err != nil {
 					return
 				}
-				go tunnel(client, c, target)
+				if names != nil {
+					go names.serve(c, target)
+				} else {
+					go tunnel(client, c, target)
+				}
 			}
 		}()
 	}
@@ -205,21 +239,29 @@ func noIPv6(err error) bool {
 
 func tunnel(client *ssh.Client, c net.Conn, port int) {
 	defer c.Close()
-	to, err := client.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-	if err != nil {
-		to, err = client.Dial("tcp", net.JoinHostPort("::1", strconv.Itoa(port)))
+	if to, err := dialLocal(client.Dial, port); err == nil {
+		join(c, c, to)
 	}
+}
+
+func dialLocal(dial func(network, address string) (net.Conn, error), port int) (net.Conn, error) {
+	to, err := dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
-		return
+		to, err = dial("tcp", net.JoinHostPort("::1", strconv.Itoa(port)))
 	}
+	return to, err
+}
+
+// join passes on both ways until both have ended. What comes from c is read from from.
+func join(c net.Conn, from io.Reader, to net.Conn) {
 	defer to.Close()
 	var both sync.WaitGroup
-	for _, way := range [][2]net.Conn{{c, to}, {to, c}} {
-		both.Go(func() {
-			io.Copy(way[0], way[1])
-			way[0].(interface{ CloseWrite() error }).CloseWrite()
-		})
+	pass := func(to net.Conn, from io.Reader) {
+		io.Copy(to, from)
+		to.(interface{ CloseWrite() error }).CloseWrite()
 	}
+	both.Go(func() { pass(to, from) })
+	both.Go(func() { pass(c, to) })
 	both.Wait()
 }
 

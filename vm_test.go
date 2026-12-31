@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"net"
 	"net/http"
@@ -529,10 +530,11 @@ func TestUserSSHConfigIsKept(t *testing.T) {
 	if err := includeInUserConfig("C:/a/ssh_config"); err != nil {
 		t.Fatal("without a config file:", err)
 	}
-	const include = "Include \"C:/a/ssh_config\"\r\n\r\n"
+	const include = "Include \"C:/a/ssh_config\" \"/c/a/ssh_config\"\r\n\r\n"
 	for old, want := range map[string]string{
-		"Host x\n  User y\n":             include + "Host x\n  User y\n",
-		"\xef\xbb\xbfHost x\r\n  Port 1": "\xef\xbb\xbf" + include + "Host x\r\n  Port 1",
+		"Host x\n  User y\n":                          include + "Host x\n  User y\n",
+		"\xef\xbb\xbfHost x\r\n  Port 1":              "\xef\xbb\xbf" + include + "Host x\r\n  Port 1",
+		"Include \"C:/a/ssh_config\"\r\n\r\nHost x\n": include + "Host x\n",
 	} {
 		if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
 			t.Fatal(err)
@@ -548,14 +550,10 @@ func TestUserSSHConfigIsKept(t *testing.T) {
 	}
 }
 
-// Without it fish and zsh do not run Windows programs, and git ignores hooks on C:.
-func TestFilesOnCAreExecutable(t *testing.T) {
+func useFilesOnC(t *testing.T) *sftp.Client {
 	toServer, fromClient := io.Pipe()
 	toClient, fromServer := io.Pipe()
-	server, err := sftp.NewServer(struct {
-		io.Reader
-		io.WriteCloser
-	}{toServer, executable{fromServer}})
+	server, err := sftp.NewServer(newFilesOnC(toServer, fromServer))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -564,7 +562,66 @@ func TestFilesOnCAreExecutable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
+	t.Cleanup(func() { client.Close() })
+	return client
+}
+
+// sshfs may ask to remove a folder before it asks to close it, and Windows removes no folder that is open.
+func TestFolderOnCIsRemovedOnceItIsClosed(t *testing.T) {
+	client := useFilesOnC(t)
+	folder := filepath.Join(t.TempDir(), "a b")
+	name := "/" + filepath.ToSlash(folder)
+	for _, open := range []time.Duration{0, 100 * time.Millisecond} {
+		if err := os.Mkdir(folder, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(folder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.AfterFunc(open, func() { f.Close() })
+		if err := client.RemoveDirectory(name); err != nil {
+			t.Errorf("open for %v: %v", open, err)
+		}
+		if _, err := os.Stat(folder); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("open for %v, the folder is still there: %v", open, err)
+		}
+	}
+	if err := client.RemoveDirectory(name); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("without the folder: %v", err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(folder, "in"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	begin := time.Now()
+	if err := client.RemoveDirectory(name); err == nil || time.Since(begin) > 500*time.Millisecond {
+		t.Errorf("with something in the folder: %v after %v", err, time.Since(begin))
+	}
+	in, err := os.Open(filepath.Join(folder, "in"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	answered := make(chan error)
+	go func() { answered <- client.RemoveDirectory(name + "/in") }()
+	begin = time.Now()
+	for range 20 {
+		if _, err := client.Stat(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if took := time.Since(begin); took > 500*time.Millisecond {
+		t.Errorf("another request waited %v", took)
+	}
+	if err := <-answered; err == nil {
+		t.Error("a folder that stays open was removed")
+	}
+}
+
+// Without it fish and zsh do not run Windows programs, and git ignores hooks on C:.
+func TestFilesOnCAreExecutable(t *testing.T) {
+	client := useFilesOnC(t)
 	path := filepath.Join(t.TempDir(), "a.exe")
 	content := []byte("MZ")
 	if err := os.WriteFile(path, content, 0o600); err != nil {
@@ -818,12 +875,12 @@ func TestPortsOfWindowsProgramsAreLeftAlone(t *testing.T) {
 		case *windows.SockaddrInet6:
 			port = a.Port
 		}
-		if f := forward(nil, port, port); f.Problem == "" {
+		if f := forward(nil, port, port, nil); f.Problem == "" {
 			t.Errorf("took port %d from a program that has it at %s", port, c.name)
 			f.close()
 		}
 		windows.Closesocket(s)
-		if f := forward(nil, port, port); f.Problem != "" || len(f.listeners) != 2 {
+		if f := forward(nil, port, port, nil); f.Problem != "" || len(f.listeners) != 2 {
 			t.Errorf("port %d is free again, but: %s", port, f.Problem)
 		} else {
 			f.close()

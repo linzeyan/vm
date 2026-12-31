@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path"
 	"reflect"
 	"regexp"
@@ -44,7 +43,7 @@ func TestContainersAreListedByName(t *testing.T) {
 				{"IP":"0.0.0.0","PrivatePort":53,"PublicPort":53,"Type":"udp"}],
 				"Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"web"},
 				"Mounts":[{"Type":"volume","Name":"files"},{"Type":"bind","Source":"/mnt/c"}],
-				"NetworkSettings":{"Networks":{"shop_default":{},"bridge":{}}}},
+				"NetworkSettings":{"Networks":{"shop_default":{"IPAddress":"172.18.0.2"},"bridge":{"IPAddress":""}}}},
 			{"Id":"a","Names":["/web/store","/db"],"Image":"postgres:18","State":"exited","Status":"Exited (137) 3 days ago"}]`)
 	})
 	all, err := d.containers()
@@ -56,6 +55,7 @@ func TestContainersAreListedByName(t *testing.T) {
 		{
 			ID: "b", Name: "web", Project: "shop", Service: "web", Image: "nginx", ImageID: "i", Created: 7, State: "running",
 			Ports: []int{8080}, Volumes: []string{"files"}, Networks: []string{"bridge", "shop_default"},
+			Address: "web.shop.localhost", ip: "172.18.0.2", webPort: 80,
 		},
 	}
 	if !reflect.DeepEqual(all, want) {
@@ -204,7 +204,8 @@ func TestLoadIsSinceTheLastReport(t *testing.T) {
 	see("102.50 4 "+group+" 7000000 104857600", 25, 100) // 1 of 4 CPUs
 	see("102.50 4 "+group+" 7000000 104857600", 0, 100)
 	see("104.50 4", 0, 0)
-	see("106.50 4 "+group+" 1000 475136", 0, 1) // It started again, with less than 1 MB.
+	see("106.50 4 "+group+" 1000 475136", 0, 1)                         // It started again, with less than 1 MB.
+	see("108.50 4 /sys/fs/cgroup/docker/"+id+" 4001000 1048576", 50, 1) // where there is no systemd
 	if err := used.measure("", all); err == nil {
 		t.Error("an empty report is no error")
 	}
@@ -314,17 +315,9 @@ func TestAptTellsProgramsHowFarItIs(t *testing.T) {
 	}
 }
 
-func TestDockerIsOnlyForUbuntu(t *testing.T) {
+func TestDockerIsToldWhatToDo(t *testing.T) {
 	useTempHome(t)
 	m := saved(t, "dev")
-	m.System = "debian"
-	p, ok := m.docker([]string{"on"}).(problem)
-	if !ok || p.code != "docker system" {
-		t.Errorf("got %v", p)
-	}
-	if _, err := os.Stat(m.path("docker.log")); err == nil {
-		t.Error("it did something")
-	}
 	for _, args := range [][]string{nil, {"yes"}, {"on", "off"}, {"watch"}, {"logs", "web"}} {
 		if err := m.docker(args); err != errUsage {
 			t.Errorf("%v: got %v", args, err)

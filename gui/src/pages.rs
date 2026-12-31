@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 use egui::{Align, Label, Layout, RichText, Slider, TextWrapMode, Ui, vec2};
 
 use crate::app::{App, Page, Pick, Question, SHOWN, Sample, Tab, USER};
-use crate::host::{self, DOCKER_SYSTEM, ITSELF, Machine, Port, Power, SYSTEMS, Size, Work};
+use crate::host::{self, ITSELF, Machine, Port, Power, SYSTEMS, Size, Work};
 use crate::look::{
     self, GAP, Kind, button, button_with, card, choice, dim, field, graph, icon, icon_button, line, look, meter, page,
     row, switch, tile, title,
@@ -318,7 +318,7 @@ impl App {
         if let Some(editor) = &self.editor {
             line(ui);
             row(ui, "VS Code", "用 Remote - SSH 擴充套件開家目錄。", |ui| {
-                ui.add_enabled_ui(on, |ui| {
+                ui.add_enabled_ui(on && machine.power != Power::Starting, |ui| {
                     if button(ui, Kind::Plain, "開啟").clicked() {
                         host::open_in_editor(editor, machine);
                     }
@@ -486,10 +486,8 @@ impl App {
             });
         });
 
-        if machine.system == DOCKER_SYSTEM {
-            title(ui, "Docker");
-            card(ui, |ui| self.docker_switch(ui, machine, busy));
-        }
+        title(ui, "Docker");
+        card(ui, |ui| self.docker_switch(ui, machine, busy));
 
         title(ui, "刪除");
         card(ui, |ui| {

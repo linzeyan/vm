@@ -105,6 +105,11 @@ pub mod icon {
     pub const RESTART: &str = "\u{e72c}";
     pub const LOG: &str = "\u{e8fd}";
     pub const UP: &str = "\u{e70e}";
+    pub const CHECK: &str = "\u{e73e}";
+    pub const SAVE: &str = "\u{e74e}";
+    pub const BUILD: &str = "\u{e90f}";
+    pub const FILE: &str = "\u{e8a5}";
+    pub const INSIDE: &str = "\u{f12b}";
 }
 
 pub fn bold() -> FontFamily {
@@ -575,6 +580,22 @@ pub fn tile_of(ui: &Ui, rect: Rect, kind: &str) {
     ui.painter().rect_filled(rect, 7.0, rgb(COLORS[hash as usize % COLORS.len()]));
     let letter: String = kind.chars().find(|c| c.is_alphanumeric()).into_iter().flat_map(char::to_uppercase).collect();
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, letter, FontId::new(15.0, bold()), Color32::WHITE);
+}
+
+/// In the middle of `rect`. Without `on` it is for several things, and some of them are chosen.
+pub fn check(ui: &Ui, rect: Rect, on: Option<bool>) {
+    let look = look(ui);
+    let rect = Rect::from_center_size(rect.center(), vec2(18.0, 18.0));
+    if on == Some(false) {
+        ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.5_f32, look.dim), StrokeKind::Inside);
+        return;
+    }
+    ui.painter().rect_filled(rect, 4.0, look.main);
+    if on.is_some() {
+        icon_in(ui, rect, icon::CHECK, 11.0, Color32::WHITE);
+    } else {
+        ui.painter().rect_filled(Rect::from_center_size(rect.center(), vec2(8.0, 2.0)), 1.0, Color32::WHITE);
+    }
 }
 
 pub fn icon_in(ui: &Ui, rect: Rect, icon: &str, size: f32, color: Color32) {

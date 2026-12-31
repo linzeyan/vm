@@ -3,32 +3,71 @@ set -e
 exec 9>/run/vm-docker.lock
 flock 9
 if [ "$1" = off ]; then
-  systemctl disable --now docker.socket docker.service containerd.service
+  if [ -d /run/systemd/system ]; then
+    systemctl disable --now docker.socket docker.service containerd.service
+  else
+    rc-update -q del docker default
+    rc-service -q docker stop
+  fi
   exit
 fi
 unfinished=/var/lib/vm-docker-unfinished
 if ! [ -x /usr/bin/dockerd ] || [ -e $unfinished ]; then
   touch $unfinished
   . /etc/os-release
-  from=https://download.docker.com/linux/$ID
-  install -d /etc/apt/keyrings
-  curl -fsS --retry 3 -o /etc/apt/keyrings/docker.asc "$from/gpg"
-  cat >/etc/apt/sources.list.d/docker.sources <<END
+  from=https://download.docker.com/linux
+  official="docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"
+  case $ID in
+  ubuntu | debian)
+    install -d /etc/apt/keyrings
+    curl -fsS --retry 3 -o /etc/apt/keyrings/docker.asc "$from/$ID/gpg"
+    cat >/etc/apt/sources.list.d/docker.sources <<END
 Types: deb
-URIs: $from
+URIs: $from/$ID
 Suites: $VERSION_CODENAME
 Components: stable
 Architectures: $(dpkg --print-architecture)
 Signed-By: /etc/apt/keyrings/docker.asc
 END
-  exec 8>/var/lib/apt/daily_lock
-  flock 8
-  export DEBIAN_FRONTEND=noninteractive
-  apt="apt-get -q -o DPkg::Lock::Timeout=600 -o Acquire::Retries=3"
-  dpkg --configure -a || true
-  $apt update
-  $apt -o APT::Status-Fd=1 install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+    exec 8>/var/lib/apt/daily_lock
+    flock 8
+    export DEBIAN_FRONTEND=noninteractive
+    apt="apt-get -q -o DPkg::Lock::Timeout=600 -o Acquire::Retries=3"
+    dpkg --configure -a || true
+    $apt update
+    $apt -o APT::Status-Fd=1 install -y $official
+    ;;
+  fedora | rocky | almalinux)
+    [ "$ID" = fedora ] || ID=rhel
+    curl -fsS --retry 3 -o /etc/yum.repos.d/docker-ce.repo "$from/$ID/docker-ce.repo"
+    dnf -y --setopt=install_weak_deps=0 install $official
+    ;;
+  opensuse*)
+    ZYPP_LOCK_TIMEOUT=600 zypper --non-interactive install --no-recommends docker docker-buildx docker-compose
+    ;;
+  arch)
+    if ! [ -d "/lib/modules/$(uname -r)" ]; then
+      echo "The kernel was updated: restart the machine, then try again"
+      exit 1
+    fi
+    pgrep -x pacman >/dev/null || rm -f /var/lib/pacman/db.lck
+    pacman -Sy --needed --noconfirm --noprogressbar docker docker-buildx docker-compose
+    ;;
+  alpine)
+    apk --wait 600 add docker docker-cli-buildx docker-cli-compose
+    ;;
+  *)
+    echo "vm cannot install Docker in $ID"
+    exit 1
+    ;;
+  esac
   rm $unfinished
 fi
-usermod -aG docker "$2"
-systemctl enable --now docker.service
+if [ -d /run/systemd/system ]; then
+  usermod -aG docker "$2"
+  systemctl enable --now docker.service
+else
+  addgroup "$2" docker
+  rc-update -q add docker default
+  rc-service -q docker start
+fi

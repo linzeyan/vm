@@ -25,7 +25,8 @@ if ! [ -x /usr/bin/sshfs ]; then
     pacman="sudo pacman --noconfirm --noprogressbar"
     sudo modprobe -a fuse binfmt_misc && $pacman -Sy --needed archlinux-keyring >/dev/null && $pacman -Su sshfs >/dev/null
   else
-    sudo apk add -q sshfs
+    sudo apk add -q sshfs && timeout 60 sh -c 'while [ -e /run/openrc/rc.starting ]; do sleep 0.2; done' &&
+      { [ -e /etc/runlevels/default/sshd ] || sudo rc-service -q sshd stop; }
   fi || exit 1
 fi
 timeout 20 bash -c 'until mountpoint -q /mnt/c; do sleep 0.1; done' || { echo 'C:\ did not appear at /mnt/c'; exit 1; }

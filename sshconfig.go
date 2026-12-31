@@ -81,9 +81,16 @@ func includeInUserConfig(file string) error {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	line := fmt.Appendf(nil, "Include \"%s\"", file)
+	before := fmt.Appendf(nil, "Include \"%s\"", file)
+	line := before
+	if letter, rest, ok := strings.Cut(file, ":"); ok {
+		line = fmt.Appendf(before, " \"/%s%s\"", strings.ToLower(letter), rest)
+	}
 	if bytes.Contains(old, line) {
 		return nil
+	}
+	if bytes.Contains(old, before) {
+		return os.WriteFile(path, bytes.Replace(old, before, line, 1), 0o600)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err

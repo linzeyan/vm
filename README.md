@@ -50,21 +50,24 @@ vm version
 - **記錄**：初始化腳本、開機、背景程式和 QEMU 的輸出。
 - **設定**：調整規格、執行初始化腳本、啟用 Docker、刪除。
 
-有 Ubuntu 24.04 的 VM 時，左邊還有「[Docker](#docker)」：容器、映像檔、Volume、網路。
+有 VM 時，左邊還有「[Docker](#docker)」：容器、映像檔、Volume、網路。
 
 視窗開著時，用 `vm` 指令做的改變也會馬上出現在裡面。關掉視窗，VM 和正在做的事都會繼續。
 
 ## Docker
 
-在視窗左邊的「容器」按「啟用 Docker」，或執行 `vm docker dev on`。它會在那台 VM 裡安裝 Docker 官方的套件（約 110 MB），之後開機就會自己啟動。目前只有 Ubuntu 24.04 可以。
+在視窗左邊的「容器」按「啟用 Docker」，或執行 `vm docker dev on`。它會在那台 VM 裡安裝 Docker（約 110 MB），之後開機就會自己啟動。每種系統都可以：Ubuntu、Debian、Fedora、Rocky、AlmaLinux 裝 Docker 官方的套件，Arch、Alpine、openSUSE 裝系統自己的。
 
 啟用後打開**新的**終端機，`docker`、`docker compose`、`docker buildx` 都能直接用，不用 `sudo`。容器對外的連接埠和 VM 裡其他程式一樣，用 Windows 的 `localhost` 就連得到。
 
+有網頁的容器也可以用名稱打開，不用對外開連接埠：容器 `web` 是 `http://web.localhost`，Compose 專案 `shop` 的服務 `api` 是 `http://api.shop.localhost`。它用的是 Windows 的連接埠 80，所以一次只有一台 VM 能用，先開機的先拿到；80 已經有別的程式在用時就沒有名稱可用。瀏覽器和 `curl` 都認得，其他 Windows 程式不一定。映像檔有好幾個連接埠時依序找 80、8080、3000、8000、5000，再來是最小的。
+
 視窗可以做的事：
 
-- **容器**：每個容器的狀態、連接埠、CPU、記憶體；啟動、停止、重新啟動、刪除，打開裡面的終端機，用瀏覽器打開。Compose 專案是一組，可以整組操作、一起看記錄。點一個容器可以看它的記錄、設定和最近兩分鐘的用量。
+- **容器**：每個容器的狀態、連接埠、CPU、記憶體；啟動、停止、重新啟動、刪除，打開裡面的終端機，用瀏覽器打開。按「選取」可以一次處理好幾個。Compose 專案是一組，可以整組操作、一起看記錄。點一個容器可以看它的記錄、設定、裡面的檔案和最近兩分鐘的用量；檔案可以存到電腦，也可以放進去。
 - **新增容器**：填映像檔、連接埠、環境變數（可以貼上 `.env` 的內容）和要掛載的資料夾，Windows 的資料夾直接寫 `C:\資料:/data`（只能用 C 槽的）。
-- **映像檔、Volume、網路**：誰在用、多大；下載映像檔、刪除、清理沒在用的。
+- **映像檔、Volume、網路**：誰在用、多大；下載映像檔、刪除、清理沒在用的。映像檔可以匯出成一個檔案，再匯入別台。
+- **建置**：`docker build` 和 `docker compose build` 的結果、花多久和過程。
 
 `vm docker dev off` 會停掉所有容器，開機也不再啟動；容器和資料都留著，再 `on` 就回來。Windows 這邊沒有 `docker` 指令，用 `vm run dev docker ps` 或 VM 的終端機。
 
@@ -183,21 +186,21 @@ wslpath -w .                                轉換路徑，-u 是反方向
 
 指令最前面加 `--json`，例如 `vm --json ls`。`ls` 和 `port` 在 stdout 輸出 JSON；stderr 每一行是一個 JSON 物件，回報進度和錯誤。[VDITerm](https://github.com/linzeyan/VDITerm) 的虛擬機功能就是這樣用的。
 
-`vm --json ls` 是陣列，每台一個物件：`name`、`system`（`--os` 的值）、`state`（`stopped`、`running`、`waiting for disk space`）、`cpus`、`memoryMB`、`usedGB`、`diskGB`、`drive`（沒掛上就是空字串）、`resized`（CPU 或記憶體改了，下次開機才生效）、`init`（初始化腳本：`running`、`unfinished`、`done`，沒有腳本就是空字串）、`docker`（Docker 有沒有啟用）。
+`vm --json ls` 是陣列，每台一個物件：`name`、`system`（`--os` 的值）、`state`（`stopped`、`running`、`waiting for disk space`）、`cpus`、`memoryMB`、`usedGB`、`diskGB`、`drive`（沒掛上就是空字串）、`ready`（開著，而且已經登入得進去）、`resized`（CPU 或記憶體改了，下次開機才生效）、`init`（初始化腳本：`running`、`unfinished`、`done`，沒有腳本就是空字串）、`docker`（Docker 有沒有啟用）。
 
 另外還有：`user`、`script`（初始化腳本在 Windows 的路徑，沒有就是空字串）、`folder`（放這台所有檔案的資料夾）。
 
-`vm --json watch` 一直執行：先印一行，內容和 `ls` 一樣，之後有任何改變就再印一行，直到它的 stdin 關閉。開著的 VM 多了 `load`（所有 CPU 合起來用了百分之幾，0 就不寫）、`heldMB`（目前佔用 Windows 多少記憶體），每台多了 `ports`（格式和 `port` 一樣）。要持續知道狀態時用這個，不要一直執行 `ls`：每執行一次，開著的 QEMU 會多佔 4 個 handle，到關機才還。
+`vm --json watch` 一直執行：先印一行，內容和 `ls` 一樣，之後有任何改變就再印一行，直到它的 stdin 關閉。開著的 VM 多了 `load`（所有 CPU 合起來用了百分之幾，0 就不寫）、`heldMB`（目前佔用 Windows 多少記憶體），多了 `names`（`web.localhost` 這種名稱會連到它的容器，不會就不寫），每台多了 `ports`（格式和 `port` 一樣）。要持續知道狀態時用這個，不要一直執行 `ls`：每執行一次，開著的 QEMU 會多佔 4 個 handle，到關機才還。
 
 `vm --json port NAME` 也是陣列：`windows`、`machine`、`problem`（空字串代表能用）、`added`（使用者自己加的，可以移除；其他的會跟著 VM 裡的程式出現和消失）。
 
 `vm --json docker NAME watch` 一直執行，直到它的 stdin 關閉：先印一行，之後 Docker 有任何改變就再印一行，容器在執行時每 2 秒更新用量。每一行是一個物件：
 
 - `on`：Docker 有沒有回應。沒有時，下面的都是空的。
-- `containers`：`id`、`name`、`project`、`service`（Compose 的，沒有就是空字串）、`image`、`imageID`、`created`（1970 年起的秒數）、`state`（Docker 的用詞）、`exitCode`、`load`（佔 VM 所有 CPU 的百分之幾）、`heldMB`、`ports`（VM 這邊的號碼，Windows 的見 `ls`）、`volumes`、`networks`。
+- `containers`：`id`、`name`、`project`、`service`（Compose 的，沒有就是空字串）、`image`、`imageID`、`created`（1970 年起的秒數）、`state`（Docker 的用詞）、`exitCode`、`load`（佔 VM 所有 CPU 的百分之幾）、`heldMB`、`ports`（VM 這邊的號碼，Windows 的見 `ls`）、`volumes`、`networks`、`address`（在瀏覽器裡的名稱，例如 `web.localhost`；看起來沒有網頁就是空字串）。
 - `images`：`id`、`names`、`mb`、`created`。`volumes`：`name`、`project`。`networks`：`name`、`driver`、`subnet`、`project`。
 
-`vm --json docker NAME logs CONTAINER…` 印出最後 5000 行記錄和之後的每一行，直到 stdin 關閉。好幾個容器時平分這 5000 行（每個至少 100 行），每行前面是「名稱 | 」；有一個讀不到時，它的那一行寫的是原因。`vm --json docker NAME pull IMAGE` 下載映像檔。其他的事用 `vm run NAME docker …` 做。
+`vm --json docker NAME logs CONTAINER…` 印出最後 5000 行記錄和之後的每一行，直到 stdin 關閉。好幾個容器時平分這 5000 行（每個至少 100 行），每行前面是「名稱 | 」；有一個讀不到時，它的那一行寫的是原因。`vm --json docker NAME files CONTAINER PATH` 印出執行中的容器裡一個路徑的內容，容器裡沒有 shell 也可以。`folder` 是 `true` 時看 `entries`（`name`、`kind`（`folder`、`file`、`other`，連結看它指到的）、`to`（連結指到哪）、`bytes`、`changed`），不然看 `bytes` 和 `text`（最前面 1 MB，不是文字就是 `null`）。`vm --json docker NAME pull IMAGE` 下載映像檔。其他的事用 `vm run NAME docker …` 做。
 
 `vm --json version` 是 `{"version":"0.1.0","updates":true}`，`updates` 是自動更新有沒有開著。
 
@@ -212,7 +215,7 @@ stderr 每行一個物件：`event`、`text`（英文說明）。`downloading` �
 | `warning` | 有一部分不能用，但會繼續 |
 | `error` | 失敗，是最後一行 |
 
-`code` 有 `memory`、`disk full`、`missing`、`exists`、`busy`、`still on`（90 秒還沒關機）、`no qemu`（要先下載或設定路徑，什麼都還沒做）、`qemu`（下載、核對或路徑不對）、`download`（系統下載失敗）、`user`（Linux 自己已經有這個使用者或群組）、`init`、`docker`（安裝或停用失敗，看 `docker.log`）、`docker system`（這個系統還不能用 Docker）、`interrupted`、`lost`（連線中斷）、`off`、`usage`。其他錯誤沒有 `code`，直接顯示 `text`。
+`code` 有 `memory`、`disk full`、`missing`、`exists`、`busy`、`still on`（等了 90 秒還沒關機，沒有硬體加速時等 5 分鐘）、`no qemu`（要先下載或設定路徑，什麼都還沒做）、`qemu`（下載、核對或路徑不對）、`download`（系統下載失敗）、`user`（Linux 自己已經有這個使用者或群組）、`init`、`docker`（安裝或停用失敗，看 `docker.log`）、`interrupted`、`lost`（連線中斷）、`off`、`usage`。其他錯誤沒有 `code`，直接顯示 `text`。
 
 ## 檔案位置
 

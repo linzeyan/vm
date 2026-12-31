@@ -34,7 +34,7 @@ const usage = `vm runs Linux machines on Windows.
                            change the size; a disk can only grow
   vm port NAME             show the ports of the machine that Windows reaches at localhost, all of them by itself
   vm port NAME 8080:80     let localhost:8080 lead to port 80 as well; undo it with: vm port NAME 8080 --remove
-  vm docker NAME on|off    install Docker in the machine and start it, or stop it; only in ubuntu so far
+  vm docker NAME on|off    install Docker in the machine and start it, or stop it
   vm rm NAME [--yes]       delete a machine and everything in it
   vm qemu                  show which QEMU runs the machines
   vm qemu download|PATH    download it, or use the one in a folder that you have
@@ -345,6 +345,7 @@ type status struct {
 	UsedGB   float64 `json:"usedGB"`
 	DiskGB   int     `json:"diskGB"`
 	Drive    string  `json:"drive"`
+	Ready    bool    `json:"ready"`   // it is on and lets us in
 	Resized  bool    `json:"resized"` // it has the new CPUs or memory only when it starts again
 	Init     string  `json:"init"`
 
@@ -356,6 +357,7 @@ type status struct {
 	HeldMB int    `json:"heldMB,omitzero"`
 
 	Ports []forwarding `json:"ports,omitzero"`
+	Names bool         `json:"names,omitzero"` // whether names like web.localhost lead to its containers, only from watch
 }
 
 // outside is what can be told without QEMU.
@@ -369,7 +371,7 @@ func (m *Machine) outside() status {
 func (m *Machine) status() status {
 	s := m.outside()
 	if m.running() {
-		s.State, s.Drive, s.Resized = "running", m.drive(), m.resized()
+		s.State, s.Ready, s.Drive, s.Resized = "running", m.ready(), m.drive(), m.resized()
 		if m.diskFull() {
 			s.State = "waiting for disk space"
 		}

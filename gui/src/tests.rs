@@ -40,9 +40,20 @@ case "$1 $3" in
 	follow machines ;;
 "docker watch") follow containers ;;
 "docker logs") follow log ;;
+"docker files")
+	printf '%s\n' "$*" >>asked
+	case $5 in
+	*.*) cat file ;;
+	*) cat files ;;
+	esac
+	exit ;;
+"run docker buildx history logs"*) cat build; exit ;;
 "run docker")
+	case "$4 $6" in
+	inspect*) cat inspect; exit ;;
+	"buildx ls") cat builds; exit ;;
+	esac
 	case $4 in
-	inspect) cat inspect; exit ;;
 	system) echo '{"Volumes":[{"Name":"shop_data","Size":"48.2MB"},{"Name":"old","Size":"0B"}]}'; exit ;;
 	esac ;;
 esac
@@ -55,18 +66,18 @@ printf '%s\n' "$*" >>asked
 "#;
 
 const RUNNING: &str = r#"{"name":"dev","system":"ubuntu","state":"running","cpus":4,"memoryMB":4096,"usedGB":12.34,"diskGB":40,"drive":"V:",
-"resized":false,"init":"done","docker":false,"user":"me","script":"C:\\Users\\me\\setup.sh","folder":"FOLDER","load":37,"heldMB":2650,"ports":[
+"ready":true,"resized":false,"init":"done","docker":false,"user":"me","script":"C:\\Users\\me\\setup.sh","folder":"FOLDER","load":37,"heldMB":2650,"ports":[
 {"windows":3000,"machine":3000,"problem":"","added":false},{"windows":8080,"machine":80,"problem":"","added":true},
 {"windows":5432,"machine":5432,"problem":"in use or reserved on Windows","added":false}]}"#;
 const STOPPED: &str = r#"{"name":"build","system":"debian","state":"stopped","cpus":2,"memoryMB":2048,"usedGB":1.9,"diskGB":20,"drive":"",
-"resized":false,"init":"","docker":false,"user":"dev","script":"","folder":"FOLDER","ports":[]}"#;
+"ready":false,"resized":false,"init":"","docker":false,"user":"dev","script":"","folder":"FOLDER","ports":[]}"#;
 
 const CONTAINERS: &str = r#"{"on":true,"containers":[
-{"id":"aaa","name":"db","project":"","service":"","image":"postgres:18","imageID":"i2","created":1767000000,"state":"exited","exitCode":137,"load":0,"heldMB":0,"ports":[],"volumes":[],"networks":["bridge"]},
-{"id":"bbb","name":"web","project":"","service":"","image":"nginx:alpine","imageID":"i1","created":1767100000,"state":"running","exitCode":0,"load":3,"heldMB":45,"ports":[80,5432],"volumes":[],"networks":["bridge"]},
-{"id":"ccc","name":"shop-api-1","project":"shop","service":"api","image":"ghcr.io/shop/api:2","imageID":"i3","created":1767100000,"state":"running","exitCode":0,"load":21,"heldMB":310,"ports":[3000],"volumes":[],"networks":["shop_default"]},
-{"id":"ddd","name":"shop-db-1","project":"shop","service":"db","image":"postgres:18","imageID":"i2","created":1767100000,"state":"running","exitCode":0,"load":4,"heldMB":128,"ports":[],"volumes":["shop_data"],"networks":["shop_default"]},
-{"id":"eee","name":"shop-job-1","project":"shop","service":"job","image":"ghcr.io/shop/api:2","imageID":"i3","created":1767100000,"state":"exited","exitCode":1,"load":0,"heldMB":0,"ports":[],"volumes":[],"networks":["shop_default"]}],
+{"id":"aaa","name":"db","project":"","service":"","image":"postgres:18","imageID":"i2","created":1767000000,"state":"exited","exitCode":137,"load":0,"heldMB":0,"ports":[],"volumes":[],"networks":["bridge"],"address":""},
+{"id":"bbb","name":"web","project":"","service":"","image":"nginx:alpine","imageID":"i1","created":1767100000,"state":"running","exitCode":0,"load":3,"heldMB":45,"ports":[80,5432],"volumes":[],"networks":["bridge"],"address":"web.localhost"},
+{"id":"ccc","name":"shop-api-1","project":"shop","service":"api","image":"ghcr.io/shop/api:2","imageID":"i3","created":1767100000,"state":"running","exitCode":0,"load":21,"heldMB":310,"ports":[3000],"volumes":[],"networks":["shop_default"],"address":"api.shop.localhost"},
+{"id":"ddd","name":"shop-db-1","project":"shop","service":"db","image":"postgres:18","imageID":"i2","created":1767100000,"state":"running","exitCode":0,"load":4,"heldMB":128,"ports":[],"volumes":["shop_data"],"networks":["shop_default"],"address":""},
+{"id":"eee","name":"shop-job-1","project":"shop","service":"job","image":"ghcr.io/shop/api:2","imageID":"i3","created":1767100000,"state":"exited","exitCode":1,"load":0,"heldMB":0,"ports":[],"volumes":[],"networks":["shop_default"],"address":""}],
 "images":[{"id":"i1","names":["nginx:alpine"],"mb":74,"created":1766000000},{"id":"i2","names":["postgres:18"],"mb":468,"created":1765000000},
 {"id":"i3","names":["ghcr.io/shop/api:2"],"mb":212,"created":1767000000},{"id":"i4","names":["busybox:latest","busybox:1.37"],"mb":4,"created":1727000000},{"id":"sha256:i5","names":[],"mb":212,"created":1766900000},{"id":"sha256:i6","names":["ghcr.io/shop/api"],"mb":211,"created":1766900000}],
 "volumes":[{"name":"old","project":""},{"name":"shop_data","project":"shop"}],
@@ -77,6 +88,16 @@ const INSPECT: &str = r#"[{"Id":"bbb","Created":"2026-01-01T00:00:00Z","Path":"/
 "HostConfig":{"RestartPolicy":{"Name":"unless-stopped"}},"Config":{"Env":["TZ=Asia/Taipei","NGINX_VERSION=1.29.4"]},
 "Mounts":[{"Type":"bind","Source":"/mnt/c/Users/me/site","Destination":"/usr/share/nginx/html","RW":false},{"Type":"volume","Name":"cache","Source":"/var/lib/docker/volumes/cache/_data","Destination":"/var/cache","RW":true}],
 "NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.2"}},"Ports":{"80/tcp":[{"HostIp":"0.0.0.0","HostPort":"80"}],"443/tcp":null,"5432/tcp":[{"HostIp":"0.0.0.0","HostPort":"5432"}]}}}]"#;
+
+const FILES: &str = r#"{"path":"/","folder":true,"bytes":0,"text":null,"entries":[
+{"name":"etc","kind":"folder","to":"","bytes":4096,"changed":1767000000},{"name":"lib","kind":"folder","to":"usr/lib","bytes":7,"changed":1767000000},
+{"name":"var","kind":"folder","to":"","bytes":4096,"changed":1767100000},{"name":"docker.sock","kind":"other","to":"","bytes":0,"changed":1767100000},
+{"name":"entry point.sh","kind":"file","to":"","bytes":1620,"changed":1766000000},{"name":"it's.conf","kind":"file","to":"","bytes":0,"changed":1766000000}]}"#;
+const FILE: &str = r#"{"path":"/etc/nginx.conf","folder":false,"entries":[],"bytes":5242880,"text":"user nginx;\nworker_processes auto;\n"}"#;
+
+const BUILDS: &str = r#"{"cached_steps":3,"completed_at":"2026-12-31T21:40:08Z","created_at":"2026-12-31T21:38:03Z","name":"shop/api","ref":"default/default/b1","status":"Completed","total_steps":11}
+{"cached_steps":0,"completed_at":"2026-12-31T21:30:04Z","created_at":"2026-12-31T21:30:01Z","name":"shop/web","ref":"default/default/b2","status":"Error","total_steps":4}
+"#;
 
 struct Fake {
     folder: PathBuf,
@@ -96,6 +117,10 @@ impl Fake {
         fake.containers(CONTAINERS);
         fake.put("log", "ready");
         fake.put("inspect", INSPECT);
+        fake.put("files", FILES);
+        fake.put("file", FILE);
+        fake.put("builds", BUILDS);
+        fake.put("build", "#1 [internal] load build definition from Dockerfile\n#1 DONE 0.0s\n#5 RUN npm ci\n");
         fake.program(PROGRAM);
         fake
     }
@@ -153,7 +178,10 @@ impl Fake {
     }
 
     fn open_soon(&self, picks: Option<PathBuf>) -> Harness<'static, App> {
-        let app = self.app(Context::default(), picks);
+        Self::show(self.app(Context::default(), picks))
+    }
+
+    fn show(app: App) -> Harness<'static, App> {
         let mut has_fonts = false;
         let draw = move |ui: &mut egui::Ui, app: &mut App| {
             if has_fonts {
@@ -295,6 +323,25 @@ fn a_machine_whose_script_failed_is_not_made_twice() {
     click(&mut window, "重跑");
     idle(&mut window);
     assert_eq!(fake.asked().last().unwrap(), "init ubuntu");
+}
+
+#[test]
+fn a_machine_is_not_opened_before_it_lets_anybody_in() {
+    let fake = Fake::new();
+    let starting = RUNNING.replace("\"ready\":true", "\"ready\":false").replace(WITH_DOCKER.0, WITH_DOCKER.1);
+    fake.machines(&[&starting]);
+    let mut window = fake.open();
+    let can = |window: &Harness<App>, name| !window.get_by_label(name).accesskit_node().is_disabled();
+    assert_eq!((can(&window, "開啟終端機"), can(&window, "開啟"), can(&window, "關機")), (false, false, true));
+    window.get_by_label("dev, Ubuntu 24.04 · 正在開機");
+    click(&mut window, "容器");
+    window.get_by_label("正在開機…");
+    assert_eq!(fake.follows("docker dev watch"), 0);
+    window.state_mut().page = Page::Machine("dev".into(), Tab::Overview);
+    fake.machines(&[RUNNING]);
+    until(&mut window, |app| app.find("dev").unwrap().power == Power::On);
+    window.run_steps(2);
+    assert_eq!((can(&window, "開啟終端機"), can(&window, "開啟")), (true, true));
 }
 
 #[test]
@@ -461,7 +508,7 @@ fn watching_ends_with_the_window() {
     }
 }
 
-const WITH_DOCKER: (&str, &str) = ("\"docker\":false", "\"docker\":true");
+const WITH_DOCKER: (&str, &str) = ("\"docker\":false", "\"docker\":true,\"names\":true");
 
 fn docker_is_seen(app: &App) -> bool {
     app.docker().is_some()
@@ -474,6 +521,19 @@ fn with_containers(fake: &Fake) -> Harness<'static, App> {
     click(&mut window, "容器");
     until(&mut window, docker_is_seen);
     window
+}
+
+/// The same, and every dialog for a file ends with this one.
+fn with_containers_and_a_file(fake: &Fake, path: &Path) -> Harness<'static, App> {
+    fake.machines(&[&RUNNING.replace(WITH_DOCKER.0, WITH_DOCKER.1)]);
+    let mut window = fake.open_soon(Some(path.into()));
+    until(&mut window, docker_is_seen);
+    window
+}
+
+fn go(window: &mut Harness<App>, page: Page) {
+    window.state_mut().page = page;
+    window.run_steps(3);
 }
 
 /// The names in the table of containers, from top to bottom.
@@ -911,6 +971,232 @@ fn volumes_and_networks_that_are_used_stay() {
 }
 
 #[test]
+fn several_containers_are_chosen_and_stopped_at_once() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    click(&mut window, "選取");
+    window.get_by_label("選了 0 個");
+    click(&mut window, "選取 web");
+    click(&mut window, "選取 db");
+    click(&mut window, "選取 shop-api-1");
+    window.get_by_label("選了 3 個");
+    assert_eq!(window.state().page, Page::Docker(Shelf::Containers), "a click chooses, and opens nothing");
+    click(&mut window, "選取 db");
+    click(&mut window, "停止");
+    idle(&mut window);
+    assert_eq!(fake.asked(), ["run dev docker stop bbb ccc"]);
+    assert_eq!(window.state().chosen, None);
+
+    click(&mut window, "選取");
+    click(&mut window, "選取 shop");
+    window.get_by_label("選了 3 個");
+    click(&mut window, "選取 shop");
+    window.get_by_label("選了 0 個");
+    click(&mut window, "全選");
+    window.get_by_label("選了 5 個");
+    window.key_press(egui::Key::Escape);
+    window.run_steps(3);
+    assert_eq!(window.state().chosen, None);
+}
+
+#[test]
+fn all_that_is_chosen_is_deleted_after_one_question() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    click(&mut window, "選取");
+    click(&mut window, "選取 web");
+    click(&mut window, "選取 db");
+    click(&mut window, "刪除…");
+    window.get_by_label("會刪除 db、web。1 個還在執行，會直接停掉。沒有放在 Volume 或資料夾裡的檔案會一起刪掉。");
+    window.key_press(egui::Key::Escape);
+    window.run_steps(3);
+    assert_eq!(window.state().question, None);
+    window.get_by_label("選了 2 個");
+    click(&mut window, "刪除…");
+    click(&mut window, "刪除");
+    idle(&mut window);
+    assert_eq!(fake.asked(), ["run dev docker container rm --force aaa bbb"]);
+}
+
+/// A search hides some lines, and what is not seen must not be deleted.
+#[test]
+fn only_what_is_shown_can_be_chosen() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    click(&mut window, "選取");
+    click(&mut window, "全選");
+    write(&mut window, "搜尋", "nginx");
+    window.get_by_label("選了 1 個");
+    click(&mut window, "映像檔");
+    assert_eq!(window.state().chosen, None, "it was for the other page");
+    click(&mut window, "選取");
+    click(&mut window, "選取 nginx:alpine");
+    window.get_by_label("選了 1 個");
+    click(&mut window, "刪除…");
+    assert_eq!(window.state().question, None, "a container uses it");
+    click(&mut window, "Volume");
+    click(&mut window, "選取");
+    click(&mut window, "全選");
+    window.get_by_label("選了 1 個");
+    click(&mut window, "刪除…");
+    window.get_by_label("會刪除 old 和裡面的檔案，救不回來。");
+    click(&mut window, "刪除");
+    idle(&mut window);
+    assert_eq!(fake.asked(), ["run dev docker volume rm old"]);
+}
+
+#[test]
+fn a_container_without_ports_is_reached_by_its_name() {
+    let fake = Fake::new();
+    fake.containers(&CONTAINERS.replace("\"ports\":[3000]", "\"ports\":[]"));
+    let mut window = with_containers(&fake);
+    window.get_by_label("用瀏覽器開啟 localhost:8080");
+    window.get_by_label("用瀏覽器開啟 api.shop.localhost");
+    fake.machines(&[&RUNNING.replace(WITH_DOCKER.0, "\"docker\":true")]);
+    until(&mut window, |app| app.machines.iter().flatten().all(|its| !its.names));
+    assert!(window.query_by_label("用瀏覽器開啟 api.shop.localhost").is_none(), "another machine has port 80");
+    click(&mut window, "shop-api-1");
+    click(&mut window, "資訊");
+    until(&mut window, |app| app.inspected.as_ref().is_some_and(|(_, feed)| feed.ended()));
+    window.get_by_label_contains("http://api.shop.localhost（打不開");
+}
+
+#[test]
+fn the_files_of_a_container_are_looked_through() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    click(&mut window, "web");
+    click(&mut window, "檔案");
+    let seen = |app: &App| app.inside.as_ref().is_some_and(|its| its.feed.ended());
+    until(&mut window, seen);
+    click(&mut window, "etc");
+    until(&mut window, seen);
+    click(&mut window, "entry point.sh");
+    until(&mut window, seen);
+    window.get_by_label("worker_processes auto;");
+    window.get_by_label("檔案太大，只顯示最前面的 1 MB。");
+    click(&mut window, "etc");
+    until(&mut window, seen);
+    click(&mut window, "/");
+    until(&mut window, seen);
+    let asked = ["/", "/etc", "/etc/entry point.sh", "/etc", "/"].map(|path| format!("docker dev files bbb {path}"));
+    assert_eq!(fake.asked(), asked);
+
+    window.state_mut().path = "/etc".into();
+    click(&mut window, "回到容器");
+    click(&mut window, "db");
+    click(&mut window, "檔案");
+    window.get_by_label("啟動後才看得到裡面的檔案。");
+    assert_eq!(window.state().path, "/", "every container has folders of its own");
+}
+
+#[test]
+fn a_folder_that_is_gone_is_told() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    fake.put("files", "");
+    click(&mut window, "web");
+    click(&mut window, "檔案");
+    until(&mut window, |app| app.inside.as_ref().is_some_and(|its| its.feed.ended()));
+    window.get_by_label("讀不到這裡。");
+    click(&mut window, "/");
+}
+
+#[test]
+fn files_go_into_a_container_and_out_of_it() {
+    let fake = Fake::new();
+    let mine = fake.folder.join("it's mine.txt");
+    fs::write(&mine, "some\0thing").unwrap();
+    let mut window = with_containers_and_a_file(&fake, &mine);
+    window.state_mut().view = View::Files;
+    go(&mut window, Page::Container("bbb".into()));
+    until(&mut window, |app| app.inside.as_ref().is_some_and(|its| its.feed.ended()));
+
+    fake.put("do", "cat >got");
+    click(&mut window, "放進檔案…");
+    until(&mut window, |app| !app.jobs.is_empty());
+    idle(&mut window);
+    assert_eq!(fs::read(fake.folder.join("got")).unwrap(), b"some\0thing");
+    let asked = fake.asked().into_iter().rfind(|asked| asked.starts_with("run")).unwrap();
+    assert!(asked.contains(r#"cat >"$t"/'it'\''s mine.txt' && docker cp "$t"/'it'\''s mine.txt' 'bbb:/'"#), "{asked}");
+
+    fake.put("do", "printf 'from\\0inside'");
+    until(&mut window, |app| app.inside.as_ref().is_some_and(|its| its.feed.ended()));
+    click(&mut window, "把 entry point.sh 存到電腦…");
+    until(&mut window, |app| !app.jobs.is_empty());
+    idle(&mut window);
+    assert_eq!(fs::read(&mine).unwrap(), b"from\0inside");
+    let asked = fake.asked().into_iter().rfind(|asked| asked.starts_with("run")).unwrap();
+    assert_eq!(asked, "run dev sh -c docker cp --follow-link 'bbb:/entry point.sh' - | tar -xOf -");
+}
+
+/// What was there before is worth more than a half of what was to replace it.
+#[test]
+fn a_file_that_could_not_be_saved_leaves_the_old_one() {
+    let fake = Fake::new();
+    let mine = fake.folder.join("nginx.tar");
+    fs::write(&mine, "old").unwrap();
+    fake.put("do", "printf half; echo 'Error response from daemon: no space left on device' >&2; exit 1");
+    let mut window = with_containers_and_a_file(&fake, &mine);
+    go(&mut window, Page::Docker(Shelf::Images));
+    click(&mut window, "匯出 nginx:alpine…");
+    until(&mut window, |app| !app.failures.is_empty());
+    window.get_by_label("nginx:alpine：no space left on device");
+    assert_eq!(fs::read(&mine).unwrap(), b"old");
+    assert!(!fake.folder.join("nginx.tar.part").exists());
+    assert_eq!(fake.asked(), ["run dev docker save nginx:alpine"]);
+}
+
+#[test]
+fn images_go_to_a_file_and_come_back() {
+    let fake = Fake::new();
+    let mine = fake.folder.join("all.tar");
+    fake.put("do", "[ \"$4\" = load ] && cat >got || printf images");
+    let mut window = with_containers_and_a_file(&fake, &mine);
+    go(&mut window, Page::Docker(Shelf::Images));
+    click(&mut window, "選取");
+    click(&mut window, "選取 nginx:alpine");
+    click(&mut window, "選取 busybox:latest");
+    click(&mut window, "匯出…");
+    until(&mut window, |app| !app.jobs.is_empty());
+    idle(&mut window);
+    assert_eq!(fs::read(&mine).unwrap(), b"images");
+    click(&mut window, "匯入…");
+    until(&mut window, |app| !app.jobs.is_empty());
+    idle(&mut window);
+    assert_eq!(fs::read(fake.folder.join("got")).unwrap(), b"images");
+    let save = "run dev docker save nginx:alpine busybox:latest busybox:1.37";
+    assert_eq!(fake.asked(), [save, "run dev docker load"]);
+}
+
+#[test]
+fn how_an_image_was_made_can_be_read_later() {
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    click(&mut window, "建置");
+    let listed = |app: &App| app.builds.as_ref().is_some_and(|(_, feed)| feed.ended());
+    until(&mut window, listed);
+    window.get_by_label("共 2 個");
+    click(&mut window, "shop/web");
+    until(&mut window, |app| app.build_log.as_ref().is_some_and(|(_, feed)| feed.ended()));
+    window.get_by_label("#5 RUN npm ci");
+    click(&mut window, "回到建置");
+    until(&mut window, listed);
+    fake.put("builds", BUILDS.lines().next().unwrap());
+    click(&mut window, "刪除 shop/web 的記錄");
+    idle(&mut window);
+    until(&mut window, listed);
+    window.get_by_label("共 1 個");
+    assert_eq!(fake.asked(), ["run dev docker buildx history rm b2"]);
+    fake.put("builds", "");
+    click(&mut window, "清理…");
+    click(&mut window, "刪除");
+    idle(&mut window);
+    until(&mut window, listed);
+    assert_eq!(fake.asked().last().unwrap(), "run dev docker buildx history rm --all");
+}
+
+#[test]
 fn docker_is_switched_off_after_a_question() {
     let fake = Fake::new();
     let mut window = with_containers(&fake);
@@ -939,7 +1225,7 @@ fn a_machine_that_shuts_down_takes_no_orders_for_docker() {
 
     fake.put("go", "");
     idle(&mut window);
-    window.get_by_label_contains("過了 90 秒還沒關機");
+    window.get_by_label_contains("等了很久還沒關機");
     until(&mut window, docker_is_seen);
     assert_eq!(table(&window).len(), 6, "it is still on, and so is Docker");
 
@@ -947,18 +1233,17 @@ fn a_machine_that_shuts_down_takes_no_orders_for_docker() {
     fake.machines(&[&off]);
     until(&mut window, |app| app.find("dev").unwrap().power == Power::Off);
     window.get_by_label("dev 沒有開機");
-    assert!(window.query_by_label_contains("過了 90 秒").is_none(), "it did shut down after all");
+    assert!(window.query_by_label_contains("等了很久").is_none(), "it did shut down after all");
 }
 
 #[test]
 fn what_docker_lacks_is_told_and_can_be_done() {
     let fake = Fake::new();
-    fake.machines(&[STOPPED]);
     let mut window = fake.open();
-    assert!(window.query_by_label("容器").is_none(), "no machine here can have Docker");
-    let off = STOPPED.replace("debian", "ubuntu").replace(WITH_DOCKER.0, WITH_DOCKER.1);
+    assert!(window.query_by_label("容器").is_none(), "there is no machine that could have Docker");
+    let off = STOPPED.replace(WITH_DOCKER.0, WITH_DOCKER.1);
     fake.machines(&[&off]);
-    until(&mut window, |app| app.find("build").unwrap().docker);
+    until(&mut window, |app| app.find("build").is_some());
     click(&mut window, "容器");
     window.get_by_label("build 沒有開機");
     assert_eq!(fake.follows("docker build watch"), 0);
@@ -967,7 +1252,10 @@ fn what_docker_lacks_is_told_and_can_be_done() {
     idle(&mut window);
 
     fake.containers(&NO_CONTAINERS.replace("true", "false"));
-    fake.machines(&[&off.replace("stopped", "running").replace("\"ports\"", "\"load\":1,\"heldMB\":9,\"ports\"")]);
+    fake.machines(&[&off
+        .replace("stopped", "running")
+        .replace("\"ready\":false", "\"ready\":true")
+        .replace("\"ports\"", "\"load\":1,\"heldMB\":9,\"ports\"")]);
     until(&mut window, docker_is_seen);
     window.get_by_label("正在等 Docker 啟動…");
     window.state_mut().docker.as_mut().unwrap().1.since -= Duration::from_secs(60);
@@ -1229,6 +1517,9 @@ fn every_page_can_be_drawn() {
                     && app.container_logs.as_ref().is_none_or(|(_, feed)| feed.seen.lock().unwrap().lines.len() > 70)
                     && app.inspected.as_ref().is_none_or(|(_, feed)| feed.ended())
                     && app.sizes.as_ref().is_none_or(|(_, feed)| feed.ended())
+                    && app.builds.as_ref().is_none_or(|(_, feed)| feed.ended())
+                    && app.build_log.as_ref().is_none_or(|(_, feed)| feed.ended())
+                    && app.inside.as_ref().is_none_or(|its| its.feed.ended())
             };
             let begin = Instant::now();
             app.follow_docker();
@@ -1246,6 +1537,7 @@ fn every_page_can_be_drawn() {
             ("images", Shelf::Images),
             ("volumes", Shelf::Volumes),
             ("networks", Shelf::Networks),
+            ("builds", Shelf::Builds),
         ] {
             picture(&docker, &format!("{name}-{suffix}"), theme, size, show(Page::Docker(shelf), |_| {}));
             picture(&docker, &format!("{name}-small-{suffix}"), theme, small, show(Page::Docker(shelf), |_| {}));
@@ -1259,6 +1551,15 @@ fn every_page_can_be_drawn() {
             show(web(), |app| app.view = View::Info),
         );
         picture(&docker, &format!("container-usage-{suffix}"), theme, size, show(web(), |app| app.view = View::Usage));
+        picture(&docker, &format!("files-{suffix}"), theme, size, show(web(), |app| app.view = View::Files));
+        let file =
+            show(web(), |app| (app.view, app.path) = (View::Files, "/etc/nginx/conf.d/sites/shop/nginx.conf".into()));
+        picture(&docker, &format!("file-{suffix}"), theme, small, file);
+        let chosen = |app: &mut App| app.chosen = Some(["bbb", "ccc", "ddd", "eee"].map(String::from).into());
+        let page = Page::Docker(Shelf::Containers);
+        picture(&docker, &format!("containers-chosen-{suffix}"), theme, size, show(page, chosen));
+        let build = Page::Build("b2".into(), "shop/web".into());
+        picture(&docker, &format!("build-{suffix}"), theme, small, show(build, |_| {}));
         picture(&docker, &format!("project-{suffix}"), theme, size, show(Page::Project("shop".into()), |_| {}));
         picture(
             &docker,

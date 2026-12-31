@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"vm/interop"
 )
 
 //go:embed docker.sh
@@ -40,6 +42,8 @@ func (m *Machine) docker(args []string) error {
 		return m.watchDocker()
 	case asJSON && len(args) >= 2 && args[0] == "logs":
 		return m.containerLogs(args[1:])
+	case asJSON && len(args) == 3 && args[0] == "files":
+		return m.containerFiles(args[1], args[2])
 	case asJSON && len(args) == 2 && args[0] == "pull":
 		return m.pullImage(args[1])
 	}
@@ -48,9 +52,6 @@ func (m *Machine) docker(args []string) error {
 
 // switchDocker starts the machine if it is off.
 func (m *Machine) switchDocker(to string) error {
-	if m.System != defaultSystem {
-		return problemf("docker system", "vm can set up Docker only in %s so far", systems[0].title)
-	}
 	client, err := m.start()
 	if err != nil {
 		return err
@@ -156,6 +157,10 @@ type container struct {
 	Ports    []int    `json:"ports"` // of the machine, that lead to the container
 	Volumes  []string `json:"volumes"`
 	Networks []string `json:"networks"`
+	Address  string   `json:"address"` // in a browser on Windows, for example web.localhost, "" if it seems to have no web page
+
+	ip      string
+	webPort int
 }
 
 type dockerImage struct {
@@ -225,11 +230,13 @@ func (d *dockerAPI) containers() ([]container, error) {
 		Status  string
 		Labels  labels
 		Ports   []struct {
-			PublicPort int
-			Type       string
+			PrivatePort, PublicPort int
+			Type                    string
 		}
 		Mounts          []struct{ Type, Name string }
-		NetworkSettings struct{ Networks map[string]struct{} }
+		NetworkSettings struct {
+			Networks map[string]struct{ IPAddress string }
+		}
 	}
 	if err := d.read("/containers/json", url.Values{"all": {"1"}}, &answer); err != nil {
 		return nil, err
@@ -250,11 +257,20 @@ func (d *dockerAPI) containers() ([]container, error) {
 		if code := exitCode.FindStringSubmatch(a.Status); code != nil {
 			c.Exit, _ = strconv.Atoi(code[1])
 		}
+		for _, name := range c.Networks {
+			c.ip = cmp.Or(c.ip, a.NetworkSettings.Networks[name].IPAddress)
+		}
+		var inside []int
 		for _, p := range a.Ports {
-			if p.PublicPort != 0 && p.Type == "tcp" {
-				c.Ports = append(c.Ports, p.PublicPort)
+			if p.Type == "tcp" {
+				inside = append(inside, p.PrivatePort)
+				if p.PublicPort != 0 {
+					c.Ports = append(c.Ports, p.PublicPort)
+				}
 			}
 		}
+		c.webPort = webPort(inside)
+		c.Address = c.address()
 		slices.Sort(c.Ports)
 		c.Ports = slices.Compact(c.Ports)
 		for _, m := range a.Mounts {
@@ -392,14 +408,14 @@ const reportContainers = `cpus=$(nproc); while read -r _; do awk -v cpus="$cpus"
 		if (used != "" && held != "") printf " %s %s %.0f", ARGV[i], used, held
 	}
 	print ""
-}' /sys/fs/cgroup/system.slice/docker-*.scope; done`
+}' /sys/fs/cgroup/system.slice/docker-*.scope /sys/fs/cgroup/docker/*; done`
 
 type meter struct {
 	at    float64            // in seconds
 	works map[string]float64 // in seconds, by container
 }
 
-var cgroupOfContainer = regexp.MustCompile(`docker-([0-9a-f]{64})\.scope$`)
+var cgroupOfContainer = regexp.MustCompile(`docker[-/]([0-9a-f]{64})(?:\.scope)?$`)
 
 // measure adds what the running containers use. The load is from the last report to this one.
 func (u *meter) measure(report string, all []container) error {
@@ -613,6 +629,34 @@ func (d *dockerAPI) waitForStart(container, since string) error {
 	defer r.Body.Close()
 	_, err = jsontext.NewDecoder(r.Body).ReadValue()
 	return err
+}
+
+// containerFiles prints what is at a path in a container that runs, also if it has no shell.
+func (m *Machine) containerFiles(name, path string) error {
+	client, err := m.loginIfOn()
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	var its struct{ State struct{ Pid int } }
+	if err := newDockerAPI(client.Dial).read("/containers/"+url.PathEscape(name)+"/json", nil, &its); err != nil {
+		return err
+	}
+	if its.State.Pid == 0 {
+		return problemf("off", "%s is not running", name)
+	}
+	var problems bytes.Buffer
+	s, err := client.NewSession()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	s.Stdout, s.Stderr = os.Stdout, &problems
+	err = s.Run(fmt.Sprintf("sudo %s %s %d %s", installedVMRun(), interop.ShowFiles, its.State.Pid, quote(path)))
+	if err != nil {
+		return errors.New(cmp.Or(strings.TrimPrefix(strings.TrimSpace(problems.String()), "vm: "), err.Error()))
+	}
+	return nil
 }
 
 // pullImage lets the docker command do it, which has the logins of the user, and tells programs how far it is.

@@ -43,6 +43,7 @@ func (m *Machine) launch(qemu string) error {
 		"-display", "none", "-monitor", "none", "-serial", "file:serial.log",
 		"-qmp", "unix:"+qmpSocket+",server=on,wait=off")
 	cmd.Dir = m.path("")
+	os.Remove(m.path(readyFile))
 	if err := startDetached(cmd, windows.DETACHED_PROCESS, m.path("qemu.log")); err != nil {
 		return err
 	}
@@ -117,7 +118,11 @@ func (m *Machine) powerOff(force bool) error {
 	if force {
 		command = "quit"
 	}
-	for range 18 {
+	patience := 90 * time.Second
+	if m.emulated() {
+		patience = 5 * time.Minute
+	}
+	for begin := time.Now(); time.Since(begin) < patience; {
 		if _, err := m.qmp(command, nil); err != nil && m.running() {
 			return err
 		}
@@ -130,7 +135,7 @@ func (m *Machine) powerOff(force bool) error {
 		case <-time.After(5 * time.Second):
 		}
 	}
-	return problemf("still on", "%s did not shut down in 90 s, cut the power with: vm stop %s --force", m.Name, m.Name)
+	return problemf("still on", "%s did not shut down in %.0f s, cut the power with: vm stop %s --force", m.Name, patience.Seconds(), m.Name)
 }
 
 // diskFull tells whether the machine stands still because Windows does not let it write to its disk file.

@@ -1,6 +1,8 @@
 //! The pages of Docker: containers, images, volumes and networks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,8 +11,11 @@ use egui::{
 };
 use serde_json::Value;
 
-use crate::app::{App, Failure, Page, Question, Shelf, View};
-use crate::host::{self, Container, DOCKER_SYSTEM, Docker, Image, Machine, Order, Power, Tail, Work, quote};
+use crate::app::{App, Failure, Page, Pick, Question, Shelf, View};
+use crate::host::{
+    self, Build, Container, Docker, Entry, Feed, Image, Inside, Machine, Order, Power, Tail, Through, Work, quote,
+    read_builds, read_inside,
+};
 use crate::look::{
     self, GAP, Kind, ROUND, Words, area, button, button_with, card, choice, dim, field, focus, graph, icon,
     icon_button, icon_in, line, look, page, row, switch, tall_row, tile_of, title, words,
@@ -25,7 +30,8 @@ pub enum Show {
 }
 
 const SHOWS: [(Show, &str); 3] = [(Show::All, "全部"), (Show::Running, "執行中"), (Show::Stopped, "已停止")];
-const VIEWS: [(View, &str); 3] = [(View::Log, "記錄"), (View::Info, "資訊"), (View::Usage, "用量")];
+const VIEWS: [(View, &str); 4] =
+    [(View::Log, "記錄"), (View::Info, "資訊"), (View::Files, "檔案"), (View::Usage, "用量")];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Sort {
@@ -53,8 +59,12 @@ const NEW: &str = "+";
 /// How long Docker may take after the machine is on, before we call it a problem.
 const STARTS: Duration = Duration::from_secs(30);
 const PROJECT: &str = "project:";
+/// What a change of the list of builds is about.
+pub const BUILDS: &str = "建置記錄";
 
 const TALL: f32 = 52.0;
+/// The same for files.
+const FLAT: f32 = 36.0;
 const TILE: f32 = 32.0;
 const BUTTONS: f32 = 4.0 * look::HEIGHT + 3.0 * 4.0;
 const BUILT_IN: [&str; 3] = ["bridge", "host", "none"];
@@ -85,17 +95,43 @@ impl Columns {
 }
 
 enum Line<'a> {
-    /// With all that it has, also what is not shown.
-    Project(&'a str, Vec<&'a Container>),
+    /// With all that it has, and those of them that the user is looking for.
+    Project(&'a str, Vec<&'a Container>, Vec<&'a Container>),
     Container(&'a Container),
 }
 
+/// What a click on a line of a table does.
+#[derive(Clone, Copy, PartialEq)]
+enum Click {
+    Nothing,
+    Opens,
+    /// With whether it is chosen, or nothing if only a part of it is.
+    Chooses(Option<bool>),
+}
+
+/// The command line of Windows has room for some hundred ids.
+fn for_all(what: &str, begin: &str, command: &[&str], all: &[&str]) -> Vec<Work> {
+    all.chunks(100).map(|some| order(what, begin, &[command, some].concat())).collect()
+}
+
 fn order(what: &str, begin: &str, args: &[&str]) -> Work {
-    Work::Order(Order {
-        what: what.into(),
-        begin: begin.into(),
-        args: args.iter().map(|arg| arg.to_string()).collect(),
-    })
+    order_with(what, begin, args, None)
+}
+
+fn order_with(what: &str, begin: &str, args: &[&str], file: Option<Through>) -> Work {
+    let args = args.iter().map(|arg| arg.to_string()).collect();
+    Work::Order(Order { what: what.into(), begin: begin.into(), args, file })
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// A name that Windows takes for a file, with `end` behind it.
+fn for_windows(name: &str, end: &str) -> String {
+    let allowed = |c: char| if c.is_control() || "<>:\"/\\|?*".contains(c) { '-' } else { c };
+    let name: String = name.chars().map(allowed).collect();
+    format!("{}{end}", name.trim_matches(['.', ' ']))
 }
 
 /// "nginx" of "docker.io/library/nginx:alpine".
@@ -117,8 +153,20 @@ fn tags_of(image: &Image) -> Vec<&str> {
     image.names.iter().map(String::as_str).filter(|name| has_tag(name)).collect()
 }
 
-/// What "docker image rm" needs to delete all of it.
-fn to_delete(image: &Image) -> Vec<&str> {
+fn id_of(image: &Image) -> String {
+    image.id.trim_start_matches("sha256:").chars().take(12).collect()
+}
+
+fn name_of(image: &Image) -> String {
+    match (tags_of(image).first(), image.names.first()) {
+        (Some(tag), _) => tag.to_string(),
+        (None, Some(name)) => format!("{name}（{}）", id_of(image)),
+        (None, None) => format!("沒有名稱（{}）", id_of(image)),
+    }
+}
+
+/// How docker is told to delete or to save all of it.
+fn all_of(image: &Image) -> Vec<&str> {
     let tags = tags_of(image);
     if tags.is_empty() { vec![&image.id] } else { tags }
 }
@@ -129,10 +177,16 @@ fn is_image(image: &Image, typed: &str) -> bool {
     image.names.contains(&with_tag(typed)) || id(&image.id).starts_with(&id(typed))
 }
 
-/// How Windows reaches the ports of a container.
+/// How Windows reaches a container: by its ports, or by its name if none of them leads out of the machine.
 fn addresses(machine: &Machine, container: &Container) -> Vec<String> {
     let reached = |port: &u16| machine.ports.iter().find(|its| its.machine == *port && its.problem.is_empty());
-    container.ports.iter().filter_map(reached).map(|port| format!("localhost:{}", port.windows)).collect()
+    let ports = container.ports.iter().filter_map(reached).map(|port| format!("localhost:{}", port.windows));
+    let named = container.ports.is_empty() && has_name(machine, container);
+    ports.chain(named.then(|| container.address.clone())).collect()
+}
+
+fn has_name(machine: &Machine, container: &Container) -> bool {
+    machine.names && !container.address.is_empty()
 }
 
 fn ago(seconds: u64) -> String {
@@ -268,13 +322,14 @@ fn whole<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 /// The name of a page, what is known about it, and what can be done with it. Returns whether to go back.
-fn top(ui: &mut Ui, back: bool, name: &str, about: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) -> bool {
+/// `back` says where the button at the left leads, if there is to be one.
+fn top(ui: &mut Ui, back: &str, name: &str, about: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) -> bool {
     let size = vec2(ui.available_width(), look::HEIGHT);
     let bar = ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
         right(ui);
         let rest = ui.available_size();
         let left = ui.allocate_ui_with_layout(rest, Layout::left_to_right(Align::Center), |ui| {
-            let back = back && icon_button(ui, icon::BACK, "回到容器").clicked();
+            let back = !back.is_empty() && icon_button(ui, icon::BACK, back).clicked();
             ui.scope(|ui| {
                 ui.set_max_width((ui.available_width() - 110.0).max(40.0));
                 ui.add(Label::new(RichText::new(name).heading()).truncate());
@@ -307,25 +362,40 @@ fn invite(ui: &mut Ui, name: &str, about: &str, action: &str) -> bool {
 }
 
 /// `draw` draws the line of that number, and before all of them what is above them.
-fn table(ui: &mut Ui, id: &str, count: usize, mut draw: impl FnMut(&mut Ui, Option<usize>)) {
+fn table(ui: &mut Ui, id: &str, count: usize, draw: impl FnMut(&mut Ui, Option<usize>)) {
+    table_with(ui, id, TALL, count, draw);
+}
+
+fn table_with(ui: &mut Ui, id: &str, high: f32, count: usize, mut draw: impl FnMut(&mut Ui, Option<usize>)) {
     let colors = look(ui);
     let frame = Frame::new().fill(colors.card).stroke(egui::Stroke::new(1.0_f32, colors.line)).corner_radius(10);
     frame.inner_margin(4).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         draw(ui, None);
         let area = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, true]);
-        area.show_rows(ui, TALL, count, |ui, shown| shown.for_each(|number| draw(ui, Some(number))));
+        area.show_rows(ui, high, count, |ui, shown| shown.for_each(|number| draw(ui, Some(number))));
     });
 }
 
-/// The space of a line of a table, which can be clicked or not.
-fn space(ui: &mut Ui, id: &str, name: &str, click: bool) -> (Rect, Response) {
-    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), TALL));
-    let response = ui.interact(rect, ui.id().with(id), if click { Sense::click() } else { Sense::hover() });
-    if click {
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
-        if ui.rect_contains_pointer(rect) {
-            ui.painter().rect_filled(rect, ROUND, look(ui).hover);
+/// The space of a line of a table.
+fn space(ui: &mut Ui, id: &str, name: &str, click: Click) -> (Rect, Response) {
+    space_of(ui, TALL, id, name, click)
+}
+
+fn space_of(ui: &mut Ui, high: f32, id: &str, name: &str, click: Click) -> (Rect, Response) {
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), high));
+    let sense = if click == Click::Nothing { Sense::hover() } else { Sense::click() };
+    let response = ui.interact(rect, ui.id().with(id), sense);
+    if click != Click::Nothing {
+        response.widget_info(|| match click {
+            Click::Chooses(on) => {
+                egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on == Some(true), format!("選取 {name}"))
+            }
+            _ => egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name),
+        });
+        let color = if matches!(click, Click::Chooses(on) if on != Some(false)) { Some(look(ui).chosen) } else { None };
+        if let Some(color) = color.or(ui.rect_contains_pointer(rect).then_some(look(ui).hover)) {
+            ui.painter().rect_filled(rect, ROUND, color);
         }
         focus(ui, &response, ROUND);
     }
@@ -351,24 +421,44 @@ fn tile_at(rect: Rect, left: f32) -> Rect {
     Rect::from_min_size(pos2(left, rect.center().y - TILE / 2.0), vec2(TILE, TILE))
 }
 
-/// A line of a table that is not about containers. Returns the place for its buttons.
-fn thing(ui: &mut Ui, id: &str, picture: Result<&str, &str>, name: &str, about: &str, size: &str) -> Ui {
-    let (rect, _) = space(ui, id, name, false);
+/// A line of a table that is not about containers. Returns the place for its buttons, if there are to be any.
+fn thing(
+    app: &mut App,
+    ui: &mut Ui,
+    id: &str,
+    can: bool,
+    picture: Result<&str, &str>,
+    words_of: [&str; 3],
+) -> Option<Ui> {
+    let [name, about, size] = words_of;
+    let click = app.click_of(ui, &[id], can, Click::Nothing);
+    let (rect, response) = space(ui, id, name, click);
     let tile = tile_at(rect, rect.left() + 12.0);
-    match picture {
-        Ok(kind) => tile_of(ui, tile, kind),
-        Err(icon) => plain_tile(ui, tile, icon),
+    match (click, picture) {
+        (Click::Chooses(on), _) => look::check(ui, tile, on),
+        (_, Ok(kind)) => tile_of(ui, tile, kind),
+        (_, Err(icon)) => plain_tile(ui, tile, icon),
     }
     let ends = rect.right() - 12.0 - BUTTONS - 16.0;
     words(ui, pos2(ends, rect.center().y), Align2::RIGHT_CENTER, size, Words::Plain, 90.0);
     two_lines(ui, tile.right() + 12.0, ends - 100.0, rect.center().y, name, about);
-    buttons(ui, rect, id)
+    if response.clicked() {
+        app.choose(&[id]);
+    }
+    (app.chosen.is_none() && click == Click::Nothing).then(|| buttons(ui, rect, id))
 }
 
 fn plain_tile(ui: &Ui, rect: Rect, icon: &str) {
     let colors = look(ui);
     ui.painter().rect_filled(rect, 7.0, colors.chosen);
     icon_in(ui, rect, icon, 15.0, colors.accent);
+}
+
+/// "a, b and 3 more" of the things that something is about to happen to.
+fn some(names: &[&str]) -> String {
+    const SHOWN: usize = 5;
+    let first = names.iter().take(SHOWN).map(|name| shortened(name)).collect::<Vec<_>>().join("、");
+    if names.len() > SHOWN { format!("{first}等 {} 個", names.len()) } else { first }
 }
 
 /// What uses something, in a few words.
@@ -410,6 +500,7 @@ impl App {
             Shelf::Images => self.images(ui, &machine, &docker),
             Shelf::Volumes => self.volumes(ui, &machine, &docker),
             Shelf::Networks => self.networks(ui, &machine, &docker),
+            Shelf::Builds => self.builds(ui, &machine),
         });
     }
 
@@ -426,8 +517,7 @@ impl App {
         whole(ui, |ui| {
             ui.heading(name);
             let Some(machine) = machine else {
-                let about = format!("Docker 要裝在 {} 的虛擬機裡。", host::system_name(DOCKER_SYSTEM));
-                if invite(ui, "還沒有能用 Docker 的虛擬機", &about, "新增虛擬機") {
+                if invite(ui, "還沒有虛擬機", "Docker 要裝在虛擬機裡。", "新增虛擬機") {
                     self.page = Page::New;
                 }
                 return;
@@ -438,7 +528,7 @@ impl App {
                 return;
             }
             if !machine.docker {
-                let all = self.machines.iter().flatten().filter(|its| its.system == DOCKER_SYSTEM);
+                let all = self.machines.iter().flatten();
                 let all: Vec<_> = all.map(|its| its.name.clone()).collect();
                 if all.len() > 1 {
                     let mut chosen = all.iter().position(|its| its == name).unwrap_or(0);
@@ -460,6 +550,9 @@ impl App {
                         self.start(name, Work::Start);
                     }
                 }
+                (Power::Starting, _) => {
+                    invite(ui, "正在開機…", "", "");
+                }
                 (Power::Full, _) => {
                     invite(ui, &format!("{name} 暫停中"), "C 槽滿了。清出空間後會自己繼續。", "");
                 }
@@ -475,8 +568,12 @@ impl App {
                     let about = "可以重新啟動它。容器會先停止，設定成隨 Docker 啟動的會再啟動。";
                     if !self.jobs.contains_key(&job) && invite(ui, "Docker 沒有回應", about, "重新啟動 Docker")
                     {
-                        let restart = ["sudo", "systemctl", "restart", "docker.socket", "docker.service"];
-                        self.start(&job, order("Docker", "正在重新啟動 Docker…", &restart));
+                        let restart = if machine.system == "alpine" {
+                            "sudo rc-service docker restart"
+                        } else {
+                            "sudo systemctl restart docker.socket docker.service"
+                        };
+                        self.start(&job, order("Docker", "正在重新啟動 Docker…", &[restart]));
                     }
                 }
             }
@@ -496,16 +593,74 @@ impl App {
         all.iter().for_each(|job| self.news(ui, job));
     }
 
-    /// Asks before it deletes all these, of a kind that Docker calls `kind`.
-    fn clean(&mut self, machine: &str, heading: &str, text: String, kind: &str, all: &[&str]) {
-        // The command line of Windows has room for some hundred of them.
-        let remove = |some: &[&str]| order("清理", "正在清理…", &[&["docker", kind, "rm"], some].concat());
-        let mut work: Vec<_> = all.chunks(100).map(remove).collect();
-        if kind == "image" {
-            work.push(order("清理", "正在清理…", &["docker", "builder", "prune", "--force"]));
+    /// Asks before it deletes all these with `command`, which begins with what Docker calls them, and does `rest`.
+    fn delete_all(
+        &mut self,
+        machine: &str,
+        heading: String,
+        text: String,
+        command: &[&str],
+        all: &[&str],
+        rest: Option<Work>,
+    ) {
+        let job = format!("{machine}/{NEW}{}", command[0]);
+        let work =
+            for_all("刪除", "正在刪除…", &[&["docker"], command].concat(), all).into_iter().chain(rest).collect();
+        self.question = Some(Question::Sure { heading, text, yes: "刪除", job, work });
+    }
+
+    /// A click chooses while the user is choosing, and with Ctrl it begins that. `ids` is one line of the table.
+    fn click_of(&self, ui: &Ui, ids: &[&str], can: bool, otherwise: Click) -> Click {
+        let begins = can && ui.input(|input| input.modifiers.command);
+        match &self.chosen {
+            Some(_) if !can => Click::Nothing,
+            Some(chosen) => match ids.iter().filter(|id| chosen.contains(**id)).count() {
+                0 => Click::Chooses(Some(false)),
+                some => Click::Chooses((some == ids.len()).then_some(true)),
+            },
+            None if begins => Click::Chooses(Some(false)),
+            None => otherwise,
         }
-        let job = format!("{machine}/{NEW}{kind}");
-        self.question = Some(Question::Sure { heading: heading.into(), text, yes: "刪除", job, work });
+    }
+
+    fn choose(&mut self, ids: &[&str]) {
+        let chosen = self.chosen.get_or_insert_default();
+        if ids.iter().all(|id| chosen.contains(*id)) {
+            chosen.retain(|id| !ids.contains(&id.as_str()));
+        } else {
+            chosen.extend(ids.iter().map(|id| id.to_string()));
+        }
+    }
+
+    /// The button that begins it, for a page where something can be chosen.
+    fn choose_button(&mut self, ui: &mut Ui, can: bool) {
+        ui.add_enabled_ui(can, |ui| {
+            if button(ui, Kind::Plain, "選取").on_hover_text("按住 Ctrl 點一列也可以").clicked() {
+                self.chosen = Some(BTreeSet::new());
+            }
+        });
+    }
+
+    /// The top of a page while the user is choosing among `all`. `right` has what can be done with those that are chosen.
+    fn top_of_chosen<'a>(&mut self, ui: &mut Ui, all: &[&'a str], right: impl FnOnce(&mut Self, &mut Ui, &[&'a str])) {
+        let Some(chosen) = &mut self.chosen else { return };
+        chosen.retain(|id| all.contains(&id.as_str()));
+        let now: Vec<_> = all.iter().copied().filter(|id| chosen.contains(*id)).collect();
+        let about = if now.is_empty() { "點要選的" } else { "" };
+        let done = ui.input(|input| input.key_pressed(egui::Key::Escape)) && self.question.is_none();
+        top(ui, "", &format!("選了 {} 個", now.len()), count(about.into()), |ui| {
+            let done = button(ui, Kind::Plain, "完成").clicked() || done;
+            ui.add_enabled_ui(!now.is_empty(), |ui| right(self, ui, &now));
+            let every = now.len() == all.len();
+            if button(ui, Kind::Plain, if every { "全部不選" } else { "全選" }).clicked()
+                && let Some(chosen) = &mut self.chosen
+            {
+                *chosen = if every { BTreeSet::new() } else { all.iter().map(|id| id.to_string()).collect() };
+            }
+            if done {
+                self.chosen = None;
+            }
+        });
     }
 
     /// Whether something is being done with a container, or with its project.
@@ -534,25 +689,11 @@ impl App {
 
     fn containers(&mut self, ui: &mut Ui, machine: &Machine, docker: &Docker) {
         let all = &docker.containers;
-        let running = all.iter().filter(|its| its.runs()).count();
-        let about =
-            if all.is_empty() { String::new() } else { format!("{running} 個執行中，共 {} 個", all.len()) };
-        top(ui, false, "容器", count(about), |ui| {
-            if button_with(ui, Kind::Main, icon::ADD, "新增容器").clicked() {
-                self.to_run = ToRun::default();
-                self.page = Page::Run;
-            }
-            let stopped: Vec<_> = all.iter().filter(|its| !its.runs()).collect();
-            ui.add_enabled_ui(!stopped.is_empty(), |ui| {
-                if button(ui, Kind::Plain, "清理…").clicked() {
-                    let some = stopped.iter().take(5).map(|its| its.name.as_str()).collect::<Vec<_>>().join("、");
-                    let more = if stopped.len() > 5 { format!("等 {} 個", stopped.len()) } else { String::new() };
-                    let text = format!("會刪除 {some}{more}。沒有放在 Volume 或資料夾裡的檔案會一起刪掉。");
-                    let ids: Vec<_> = stopped.iter().map(|its| its.id.as_str()).collect();
-                    self.clean(&machine.name, "要刪除已經停止的容器嗎？", text, "container", &ids);
-                }
-            });
-        });
+        if self.chosen.is_some() {
+            self.top_of_chosen_containers(ui, &machine.name, all);
+        } else {
+            self.top_of_containers(ui, &machine.name, all);
+        }
         self.all_news(ui, &machine.name);
         if all.is_empty() {
             self.no_containers(ui);
@@ -571,8 +712,67 @@ impl App {
         }
         table(ui, "containers", lines.len(), |ui, number| match number.map(|number| &lines[number]) {
             None => self.head_of_containers(ui),
-            Some(Line::Project(name, its)) => self.project_line(ui, machine, name, its),
+            Some(Line::Project(name, its, found)) => self.project_line(ui, machine, name, its, found),
             Some(Line::Container(its)) => self.container_line(ui, machine, its),
+        });
+    }
+
+    fn top_of_chosen_containers(&mut self, ui: &mut Ui, machine: &str, all: &[Container]) {
+        let found = self.lines(all).into_iter().flat_map(|line| match line {
+            Line::Project(name, _, found) if self.closed.contains(name) && self.search.trim().is_empty() => found,
+            Line::Project(..) => Vec::new(),
+            Line::Container(its) => vec![its],
+        });
+        let found: Vec<_> = found.map(|its| its.id.as_str()).collect();
+        self.top_of_chosen(ui, &found, |app, ui, ids| {
+            let its: Vec<_> = all.iter().filter(|its| ids.contains(&its.id.as_str())).collect();
+            let (runs, stopped): (Vec<&Container>, Vec<_>) = its.iter().partition(|its| its.runs());
+            if button(ui, Kind::Danger, "刪除…").clicked() {
+                let first = if runs.is_empty() {
+                    String::new()
+                } else {
+                    format!("{} 個還在執行，會直接停掉。", runs.len())
+                };
+                let names: Vec<_> = its.iter().map(|its| its.name.as_str()).collect();
+                let text = format!("會刪除 {}。{first}沒有放在 Volume 或資料夾裡的檔案會一起刪掉。", some(&names));
+                let heading = format!("要刪除這 {} 個容器嗎？", its.len());
+                app.delete_all(machine, heading, text, &["container", "rm", "--force"], ids, None);
+            }
+            let job = format!("{machine}/{NEW}container");
+            for (text, begin, what, its) in [("停止", "正在停止", "stop", runs), ("啟動", "正在啟動", "start", stopped)]
+            {
+                ui.add_enabled_ui(!its.is_empty() && !app.jobs.contains_key(&job), |ui| {
+                    if button(ui, Kind::Plain, text).clicked() {
+                        let ids: Vec<_> = its.iter().map(|its| its.id.as_str()).collect();
+                        let begin = format!("{begin} {} 個容器…", ids.len());
+                        app.start_all(&job, for_all("容器", &begin, &["docker", what], &ids));
+                        app.chosen = None;
+                    }
+                });
+            }
+        });
+    }
+
+    fn top_of_containers(&mut self, ui: &mut Ui, machine: &str, all: &[Container]) {
+        let running = all.iter().filter(|its| its.runs()).count();
+        let about =
+            if all.is_empty() { String::new() } else { format!("{running} 個執行中，共 {} 個", all.len()) };
+        top(ui, "", "容器", count(about), |ui| {
+            if button_with(ui, Kind::Main, icon::ADD, "新增容器").clicked() {
+                self.to_run = ToRun::default();
+                self.page = Page::Run;
+            }
+            let stopped: Vec<_> = all.iter().filter(|its| !its.runs()).collect();
+            ui.add_enabled_ui(!stopped.is_empty(), |ui| {
+                if button(ui, Kind::Plain, "清理…").clicked() {
+                    let names: Vec<_> = stopped.iter().map(|its| its.name.as_str()).collect();
+                    let text = format!("會刪除 {}。沒有放在 Volume 或資料夾裡的檔案會一起刪掉。", some(&names));
+                    let ids: Vec<_> = stopped.iter().map(|its| its.id.as_str()).collect();
+                    let heading = "要刪除已經停止的容器嗎？".into();
+                    self.delete_all(machine, heading, text, &["container", "rm"], &ids, None);
+                }
+            });
+            self.choose_button(ui, !all.is_empty());
         });
     }
 
@@ -619,7 +819,7 @@ impl App {
             let open = !search.is_empty() || !self.closed.contains(name);
             let inside: Vec<_> = its.iter().copied().filter(wanted).collect();
             if !inside.is_empty() {
-                lines.push(Line::Project(name, its));
+                lines.push(Line::Project(name, its, inside.clone()));
                 lines.extend(inside.into_iter().filter(|_| open).map(Line::Container));
             }
         }
@@ -665,15 +865,20 @@ impl App {
         words(ui, pos2(columns.held, y), Align2::RIGHT_CENTER, &gigabytes(held), Words::Plain, 76.0);
     }
 
-    fn project_line(&mut self, ui: &mut Ui, machine: &Machine, name: &str, its: &[&Container]) {
+    fn project_line(&mut self, ui: &mut Ui, machine: &Machine, name: &str, its: &[&Container], found: &[&Container]) {
         let id = format!("{PROJECT}{name}");
-        let (rect, response) = space(ui, &id, name, true);
+        let ids: Vec<_> = found.iter().map(|its| its.id.as_str()).collect();
+        let click = self.click_of(ui, &ids, true, Click::Opens);
+        let (rect, response) = space(ui, &id, name, click);
         let columns = Columns::of(rect);
         let open = !self.search.trim().is_empty() || !self.closed.contains(name);
         let arrow = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(12.0, 12.0));
         icon_in(ui, arrow, if open { icon::DOWN } else { icon::RIGHT }, 10.0, look(ui).dim);
         let tile = tile_at(rect, rect.left() + 32.0);
-        plain_tile(ui, tile, icon::PROJECT);
+        match click {
+            Click::Chooses(on) => look::check(ui, tile, on),
+            _ => plain_tile(ui, tile, icon::PROJECT),
+        }
         let running = its.iter().filter(|its| its.runs()).count();
         let about = match self.jobs.get(&format!("{}/{id}", machine.name)) {
             Some(job) => job.text.trim_end_matches('…').to_string(),
@@ -683,6 +888,12 @@ impl App {
         if running > 0 {
             let sum = |value: fn(&Container) -> u32| its.iter().map(|its| value(its)).sum();
             Self::usage(ui, rect, &columns, sum(|its| its.load), sum(|its| its.held));
+        }
+        if click != Click::Opens {
+            if response.clicked() {
+                self.choose(&ids);
+            }
+            return;
         }
         let mut right = buttons(ui, rect, &id);
         self.project_buttons(&mut right, machine, name, its);
@@ -742,16 +953,21 @@ impl App {
     }
 
     fn container_line(&mut self, ui: &mut Ui, machine: &Machine, its: &Container) {
-        let (rect, response) = space(ui, &its.id, &its.name, true);
+        let click = self.click_of(ui, &[&its.id], true, Click::Opens);
+        let (rect, response) = space(ui, &its.id, &its.name, click);
         let (colors, columns) = (look(ui), Columns::of(rect));
         let inset = if its.project.is_empty() { 12.0 } else { 32.0 };
         let tile = tile_at(rect, rect.left() + inset);
-        tile_of(ui, tile, short(&its.image));
         let (state, color) = self.state_of(&machine.name, its, colors);
-        let corner = tile.right_bottom() - vec2(3.0, 3.0);
-        let behind = if ui.rect_contains_pointer(rect) { colors.hover } else { colors.card };
-        ui.painter().circle_filled(corner, 7.0, behind);
-        look::dot(ui, corner, color);
+        if let Click::Chooses(on) = click {
+            look::check(ui, tile, on);
+        } else {
+            tile_of(ui, tile, short(&its.image));
+            let corner = tile.right_bottom() - vec2(3.0, 3.0);
+            let behind = if ui.rect_contains_pointer(rect) { colors.hover } else { colors.card };
+            ui.painter().circle_filled(corner, 7.0, behind);
+            look::dot(ui, corner, color);
+        }
         let about = format!("{state} · {}", its.image);
         two_lines(ui, tile.right() + 12.0, columns.name_ends(), rect.center().y, &its.name, &about);
         let addresses = addresses(machine, its);
@@ -770,12 +986,18 @@ impl App {
         if its.runs() {
             Self::usage(ui, rect, &columns, its.load, its.held);
         }
+        if click != Click::Opens {
+            if response.clicked() {
+                self.choose(&[&its.id]);
+            }
+            return;
+        }
         let mut right = buttons(ui, rect, &its.id);
         self.container_menu(&mut right, machine, its, true);
         let ui = &mut right;
         ui.add_enabled_ui(!self.is_busy(&machine.name, its), |ui| {
             if icon_button(ui, icon::DELETE, &format!("刪除 {}…", its.name)).clicked() {
-                self.ask_to_delete(&machine.name, its);
+                self.ask_all_of(&machine.name, its);
             }
             let (icon, text) = if its.runs() { (icon::STOP, "停止") } else { (icon::START, "啟動") };
             if icon_button(ui, icon, &format!("{text} {}", its.name)).clicked() {
@@ -796,6 +1018,7 @@ impl App {
 
     fn open(&mut self, page: Page) {
         self.search_log.clear();
+        self.path = "/".into();
         self.page = page;
     }
 
@@ -804,7 +1027,7 @@ impl App {
         self.start(&format!("{machine}/{}", its.id), order(&its.name, begin, &["docker", what, &its.id]));
     }
 
-    fn ask_to_delete(&mut self, machine: &str, its: &Container) {
+    fn ask_all_of(&mut self, machine: &str, its: &Container) {
         let first = if its.runs() { "它還在執行，會直接停掉。" } else { "" };
         self.question = Some(Question::Sure {
             heading: format!("要刪除 {} 嗎？", its.name),
@@ -837,6 +1060,12 @@ impl App {
                     ui.close();
                 }
             });
+            if has_name(machine, its)
+                && button_with(ui, Kind::Quiet, icon::WEB, &format!("打開 {}", its.address)).clicked()
+            {
+                host::open(&format!("http://{}", its.address));
+                ui.close();
+            }
             if button_with(ui, Kind::Quiet, icon::COPY, "複製名稱").clicked() {
                 ui.copy_text(its.name.clone());
                 ui.close();
@@ -844,7 +1073,7 @@ impl App {
             if !shell {
                 ui.add_enabled_ui(!busy, |ui| {
                     if button_with(ui, Kind::Quiet, icon::DELETE, "刪除…").clicked() {
-                        self.ask_to_delete(&machine.name, its);
+                        self.ask_all_of(&machine.name, its);
                         ui.close();
                     }
                 });
@@ -867,7 +1096,7 @@ impl App {
             let (state, color) = self.state_of(&machine.name, its, look(ui));
             let back = top(
                 ui,
-                true,
+                "回到容器",
                 &its.name,
                 |ui| look::chip(ui, &state, color),
                 |ui| {
@@ -905,6 +1134,7 @@ impl App {
             match self.view {
                 View::Log => self.container_log(ui, id),
                 View::Info => page_inside(ui, "info", |ui| self.info(ui, &machine, its)),
+                View::Files => self.files(ui, &machine, its),
                 View::Usage => self.usage_of(ui, &machine, its),
             }
         });
@@ -916,7 +1146,7 @@ impl App {
         whole(ui, |ui| {
             let running = its.iter().filter(|its| its.runs()).count();
             let about = count(format!("{running} 個執行中，共 {} 個", its.len()));
-            if top(ui, true, name, about, |ui| self.project_buttons(ui, &machine, name, &its)) {
+            if top(ui, "回到容器", name, about, |ui| self.project_buttons(ui, &machine, name, &its)) {
                 self.page = Page::Docker(Shelf::Containers);
             }
             self.all_news(ui, &machine.name);
@@ -926,42 +1156,24 @@ impl App {
 
     fn container_log(&mut self, ui: &mut Ui, id: &str) {
         let Some((_, feed)) = &self.container_logs else { return };
-        let tail = feed.seen.lock().expect("no thread panics");
-        if let Some(why) = feed.failure().and_then(|notice| notice.say("")) {
-            let again = card(ui, |ui| {
-                problem(ui, &why);
-                button(ui, Kind::Plain, "再試一次").clicked()
-            });
-            if again {
-                drop(tail);
-                self.container_logs = None;
-                return;
-            }
-            if tail.lines.is_empty() {
-                return;
-            }
+        if tail(ui, &mut self.search_log, feed, id) {
+            self.container_logs = None;
         }
-        ui.horizontal(|ui| {
-            field(ui, &mut self.search_log, "在記錄裡找", 260.0, "在記錄裡找");
-            if tail.lines.len() == Tail::LINES {
-                dim(ui, format!("只留最後 {} 行", Tail::LINES));
+    }
+
+    pub fn build_page(&mut self, ui: &mut Ui, id: &str, name: &str) {
+        if self.ready(ui, Shelf::Builds.name()).is_none() {
+            return;
+        }
+        whole(ui, |ui| {
+            if top(ui, "回到建置", name, |_| {}, |_| {}) {
+                self.page = Page::Docker(Shelf::Builds);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled_ui(!tail.lines.is_empty(), |ui| {
-                    if button_with(ui, Kind::Plain, icon::COPY, "全部複製").clicked() {
-                        ui.copy_text(tail.lines.iter().map(|line| format!("{line}\n")).collect());
-                    }
-                });
-            });
+            let Some((_, feed)) = &self.build_log else { return };
+            if tail(ui, &mut self.search_log, feed, id) {
+                self.build_log = None;
+            }
         });
-        let search = self.search_log.trim().to_lowercase();
-        if search.is_empty() {
-            // It takes a moment to ask, and Docker does not say that there is nothing.
-            let none = if feed.since.elapsed() < Duration::from_secs(5) { "正在讀取…" } else { NO_LOG };
-            return log_text(ui, id, none, tail.lines.len(), |number| &tail.lines[number]);
-        }
-        let found: Vec<_> = tail.lines.iter().filter(|line| line.to_lowercase().contains(&search)).collect();
-        log_text(ui, (id, "found"), "沒有符合的記錄。", found.len(), |number| found[number]);
     }
 
     /// What Docker says about a container.
@@ -990,6 +1202,11 @@ impl App {
             ("ID".into(), container.id.chars().take(12).collect()),
             ("建立".into(), ago(container.created)),
         ];
+        if !container.address.is_empty() {
+            let why =
+                if machine.names { "" } else { "（打不開：Windows 的連接埠 80 有別的程式在用）" };
+            about.insert(0, ("網址".into(), format!("http://{}{why}", container.address)));
+        }
         about.extend(started.map(|started| ("啟動".into(), started)));
         about.push(("自動重新啟動".into(), again.into()));
         facts(ui, "容器", &about);
@@ -1026,6 +1243,234 @@ impl App {
         facts(ui, "網路", &networks.collect::<Vec<_>>());
         let variables = texts(&its["Config"]["Env"]).into_iter().map(|line| (String::new(), line));
         facts(ui, "環境變數", &variables.collect::<Vec<_>>());
+    }
+
+    /// The folder or file of a container that `self.path` is.
+    fn files(&mut self, ui: &mut Ui, machine: &Machine, its: &Container) {
+        if !its.runs() {
+            dim(ui, "啟動後才看得到裡面的檔案。");
+            return;
+        }
+        let Some(look) = &self.inside else { return };
+        let seen = match look.feed.ended() {
+            true => {
+                let read = || read_inside(&look.feed.seen.lock().expect("no thread panics")).map(Rc::new);
+                Some(look.seen.get_or_init(read).clone())
+            }
+            false => None,
+        };
+        let why = look.feed.failure().and_then(|notice| notice.say(""));
+        let path = self.path.clone();
+        ui.horizontal(|ui| {
+            self.way(ui, &path);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| match seen.as_ref().and_then(Option::as_deref) {
+                Some(Inside::Folder(_)) => {
+                    if icon_button(ui, icon::RESTART, "重新整理").clicked() {
+                        self.inside = None;
+                    }
+                    if button(ui, Kind::Plain, "放進檔案…").clicked() {
+                        let job = format!("{}/{NEW}{}", machine.name, its.name);
+                        (self.pick)(Pick::FileFor { job, container: its.id.clone(), folder: path.clone() });
+                    }
+                }
+                Some(Inside::File { .. }) if button_with(ui, Kind::Plain, icon::SAVE, "存到電腦…").clicked() => {
+                    self.pick_place(machine, its, &path, false);
+                }
+                _ => {}
+            });
+        });
+        match seen.as_ref().map(Option::as_deref) {
+            None => drop(dim(ui, "正在讀取…")),
+            Some(None) => problem(ui, &why.unwrap_or("讀不到這裡。".into())),
+            Some(Some(Inside::Folder(all))) if all.is_empty() => drop(dim(ui, "這個資料夾是空的。")),
+            Some(Some(Inside::Folder(all))) => {
+                table_with(ui, "files", FLAT, all.len(), |ui, number| {
+                    if let Some(number) = number {
+                        self.file_line(ui, machine, its, &path, &all[number]);
+                    }
+                });
+            }
+            Some(Some(Inside::File { bytes, lines: None, .. })) => {
+                dim(ui, format!("這不是文字檔，大小是 {}。可以存到電腦再打開。", size_of(*bytes)));
+            }
+            Some(Some(Inside::File { lines: Some(lines), cut, .. })) => {
+                if *cut {
+                    dim(ui, "檔案太大，只顯示最前面的 1 MB。");
+                }
+                log_text(ui, ("file", &path), "這個檔案是空的。", lines.len(), |number| &lines[number]);
+            }
+        }
+    }
+
+    /// The folders that lead to a path, to go back to them.
+    fn way(&mut self, ui: &mut Ui, path: &str) {
+        const SHOWN: usize = 4;
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let names: Vec<_> = path.split('/').filter(|name| !name.is_empty()).collect();
+        let to = |count: usize| format!("/{}", names[..count].join("/"));
+        let hidden = names.len().saturating_sub(SHOWN);
+        if button(ui, Kind::Quiet, "/").on_hover_text("最上層").clicked() {
+            self.path = to(0);
+        }
+        if hidden > 0 && button(ui, Kind::Quiet, "…").on_hover_text(to(hidden)).clicked() {
+            self.path = to(hidden);
+        }
+        for (number, name) in names.iter().enumerate().skip(hidden) {
+            let (_, arrow) = ui.allocate_space(vec2(12.0, look::HEIGHT));
+            icon_in(ui, arrow, icon::RIGHT, 9.0, look(ui).dim);
+            if button(ui, Kind::Quiet, name).clicked() {
+                self.path = to(number + 1);
+            }
+        }
+    }
+
+    fn file_line(&mut self, ui: &mut Ui, machine: &Machine, its: &Container, folder: &str, file: &Entry) {
+        const TIME: f32 = 110.0;
+        let (inside, opens) = (file.kind == "folder", file.kind != "other");
+        let click = if opens { Click::Opens } else { Click::Nothing };
+        let (rect, response) = space_of(ui, FLAT, &file.name, &file.name, click);
+        let y = rect.center().y;
+        let (icon, color) = if inside { (icon::INSIDE, look(ui).accent) } else { (icon::FILE, look(ui).dim) };
+        icon_in(ui, Rect::from_center_size(pos2(rect.left() + 22.0, y), vec2(16.0, 16.0)), icon, 15.0, color);
+        let button = Rect::from_min_size(
+            pos2(rect.right() - 8.0 - look::HEIGHT, y - look::HEIGHT / 2.0),
+            vec2(look::HEIGHT, look::HEIGHT),
+        );
+        let time = button.left() - 12.0;
+        words(ui, pos2(time, y), Align2::RIGHT_CENTER, &ago(file.changed), Words::Small, TIME);
+        if !inside {
+            words(ui, pos2(time - TIME, y), Align2::RIGHT_CENTER, &size_of(file.bytes), Words::Small, 80.0);
+        }
+        let name = if file.to.is_empty() { file.name.clone() } else { format!("{} → {}", file.name, file.to) };
+        let left = rect.left() + 42.0;
+        words(ui, pos2(left, y), Align2::LEFT_CENTER, &name, Words::Plain, time - TIME - 90.0 - left);
+        let path = format!("{}/{}", folder.trim_end_matches('/'), file.name);
+        if opens {
+            let mut right = ui.new_child(UiBuilder::new().id_salt(&file.name).max_rect(button));
+            if icon_button(&mut right, icon::SAVE, &format!("把 {} 存到電腦…", file.name)).clicked() {
+                self.pick_place(machine, its, &path, inside);
+            }
+        }
+        if response.clicked() {
+            self.path = path;
+        }
+    }
+
+    /// Asks where to put something of a container. A folder becomes a tar file, which keeps all of it.
+    fn pick_place(&mut self, machine: &Machine, its: &Container, path: &str, folder: bool) {
+        let what = path.rsplit('/').next().unwrap_or_default().to_string();
+        let from = quote(&format!("{}:{path}", its.id));
+        let (name, command) = match folder {
+            true => (for_windows(&what, ".tar"), format!("docker cp {from} -")),
+            false => (for_windows(&what, ""), format!("docker cp --follow-link {from} - | tar -xOf -")),
+        };
+        let args = ["sh".into(), "-c".into(), command].into();
+        (self.pick)(Pick::Save { job: format!("{}/{NEW}{what}", machine.name), name, what, args });
+    }
+
+    pub fn save(&mut self, job: &str, what: String, args: Vec<String>, to: PathBuf) {
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        self.start(job, order_with(&what, &format!("正在存成 {}…", file_name(&to)), &args, Some(Through::To(to))));
+    }
+
+    pub fn bring_file(&mut self, job: &str, container: &str, folder: &str, from: PathBuf) {
+        let name = file_name(&from);
+        let (file, to) = (quote(&name), quote(&format!("{container}:{}/", folder.trim_end_matches('/'))));
+        let command = format!(
+            "t=$(mktemp -d) && cat >\"$t\"/{file} && docker cp \"$t\"/{file} {to}; code=$?; rm -r \"$t\"; exit $code"
+        );
+        let begin = format!("正在放進 {name}…");
+        self.start(job, order_with(&name, &begin, &["sh", "-c", &command], Some(Through::From(from))));
+    }
+
+    pub fn bring_image(&mut self, machine: &str, from: PathBuf) {
+        let name = file_name(&from);
+        let work = order_with(&name, &format!("正在匯入 {name}…"), &["docker", "load"], Some(Through::From(from)));
+        self.start(&format!("{machine}/{NEW}{name}"), work);
+    }
+
+    fn builds(&mut self, ui: &mut Ui, machine: &Machine) {
+        let Some((_, feed)) = &self.builds else { return };
+        let (ended, failed) = (feed.ended(), feed.failure().and_then(|notice| notice.say("")));
+        let all = read_builds(&feed.seen.lock().expect("no thread panics"));
+        let about = if ended && failed.is_none() { format!("共 {} 個", all.len()) } else { String::new() };
+        top(ui, "", Shelf::Builds.name(), count(about), |ui| {
+            if icon_button(ui, icon::RESTART, "重新整理").clicked() {
+                self.builds = None;
+            }
+            ui.add_enabled_ui(!all.is_empty(), |ui| {
+                if button(ui, Kind::Plain, "清理…").clicked() {
+                    self.question = Some(Question::Sure {
+                        heading: "要刪除全部的建置記錄嗎？".into(),
+                        text: format!("會刪除 {} 個記錄。建立好的映像檔會留著。", all.len()),
+                        yes: "刪除",
+                        job: format!("{}/{NEW}builds", machine.name),
+                        work: vec![order(BUILDS, "正在刪除…", &["docker", "buildx", "history", "rm", "--all"])],
+                    });
+                }
+            });
+            field(ui, &mut self.search, "搜尋名稱", 200.0, "搜尋");
+        });
+        self.all_news(ui, &machine.name);
+        let found = self.found(&all, |build| build.name.clone());
+        if let Some(why) = failed {
+            problem(ui, &why);
+        } else if found.is_empty() {
+            let none = "還沒有記錄。用 docker build 或 docker compose build 建立映像檔後，過程會留在這裡。";
+            let text = match (ended, all.is_empty()) {
+                (false, _) => "正在讀取…",
+                (true, true) => none,
+                (true, false) => "沒有符合的記錄。",
+            };
+            dim(ui, text);
+        } else {
+            table(ui, "builds", found.len(), |ui, number| {
+                if let Some(number) = number {
+                    self.build_line(ui, machine, found[number]);
+                }
+            });
+        }
+    }
+
+    fn build_line(&mut self, ui: &mut Ui, machine: &Machine, build: &Build) {
+        let name = if build.name.is_empty() { "沒有名稱" } else { &build.name };
+        let (rect, response) = space(ui, &build.id, name, Click::Opens);
+        let colors = look(ui);
+        let tile = tile_at(rect, rect.left() + 12.0);
+        plain_tile(ui, tile, icon::BUILD);
+        let (state, color) = match build.state.as_str() {
+            "Completed" => ("完成", colors.good),
+            "Running" => ("正在建立", colors.accent),
+            "Canceled" => ("取消了", colors.dim),
+            _ => ("失敗", colors.bad),
+        };
+        let corner = tile.right_bottom() - vec2(3.0, 3.0);
+        let behind = if ui.rect_contains_pointer(rect) { colors.hover } else { colors.card };
+        ui.painter().circle_filled(corner, 7.0, behind);
+        look::dot(ui, corner, Some(color));
+        let (begin, end) = (read_time(&build.begin), read_time(&build.end));
+        let when = begin.map(|begin| format!(" · {}", ago(begin))).unwrap_or_default();
+        let cached = if build.cached == 0 { String::new() } else { format!("，{} 步用快取", build.cached) };
+        let about = format!("{state}{when} · {} 步{cached}", build.steps);
+        let took = match begin.zip(end).map(|(begin, end)| end.saturating_sub(begin)) {
+            Some(0) => "不到 1 秒".into(),
+            Some(seconds @ ..60) => format!("{seconds} 秒"),
+            Some(seconds) => format!("{} 分 {} 秒", seconds / 60, seconds % 60),
+            None => String::new(),
+        };
+        let ends = rect.right() - 12.0 - BUTTONS - 16.0;
+        words(ui, pos2(ends, rect.center().y), Align2::RIGHT_CENTER, &took, Words::Plain, 100.0);
+        two_lines(ui, tile.right() + 12.0, ends - 110.0, rect.center().y, name, &about);
+        let job = format!("{}/build:{}", machine.name, build.id);
+        let mut right = buttons(ui, rect, &build.id);
+        right.add_enabled_ui(!self.jobs.contains_key(&job), |ui| {
+            if icon_button(ui, icon::DELETE, &format!("刪除 {name} 的記錄")).clicked() {
+                self.start(&job, order(BUILDS, "正在刪除…", &["docker", "buildx", "history", "rm", &build.id]));
+            }
+        });
+        if response.clicked() {
+            self.open(Page::Build(build.id.clone(), name.into()));
+        }
     }
 
     fn usage_of(&mut self, ui: &mut Ui, machine: &Machine, its: &Container) {
@@ -1131,16 +1576,32 @@ impl App {
     fn images(&mut self, ui: &mut Ui, machine: &Machine, docker: &Docker) {
         let using = |image: &Image| docker.containers.iter().filter(|its| its.image_id == image.id).collect::<Vec<_>>();
         let unused: Vec<_> = docker.images.iter().filter(|image| using(image).is_empty()).collect();
-        top(ui, false, "映像檔", count(format!("共 {} 個", docker.images.len())), |ui| {
-            ui.add_enabled_ui(!unused.is_empty(), |ui| {
-                if button(ui, Kind::Plain, "清理…").clicked() {
-                    let text = format!("會刪除沒有容器在用的 {} 個映像檔，和建立映像檔時留下的快取。自己建立的要重新建立，其他的可以再下載。", unused.len());
-                    let all: Vec<_> = unused.iter().flat_map(|image| to_delete(image)).collect();
-                    self.clean(&machine.name, "要刪除沒在用的映像檔嗎？", text, "image", &all);
+        let all = self.found(&docker.images, |image| image.names.join(" "));
+        if self.chosen.is_some() {
+            let can: Vec<_> = all.iter().map(|image| image.id.as_str()).collect();
+            self.top_of_chosen(ui, &can, |app, ui, ids| {
+                let its: Vec<_> = all.iter().filter(|image| ids.contains(&image.id.as_str())).collect();
+                let used = its.iter().filter(|image| !using(image).is_empty()).count();
+                ui.add_enabled_ui(used == 0, |ui| {
+                    let delete = button(ui, Kind::Danger, "刪除…");
+                    if delete.on_disabled_hover_text(format!("{used} 個有容器在用")).clicked() {
+                        let names: Vec<_> = its.iter().map(|image| name_of(image)).collect();
+                        let names: Vec<_> = names.iter().map(String::as_str).collect();
+                        let text = format!("會刪除 {}。自己建立的要重新建立才有，其他的可以再下載。", some(&names));
+                        let all: Vec<_> = its.iter().flat_map(|image| all_of(image)).collect();
+                        let heading = format!("要刪除這 {} 個映像檔嗎？", its.len());
+                        app.delete_all(&machine.name, heading, text, &["image", "rm"], &all, None);
+                    }
+                });
+                if button(ui, Kind::Plain, "匯出…").clicked() {
+                    let all: Vec<_> = its.iter().flat_map(|image| all_of(image)).collect();
+                    app.export(&machine.name, "images", &all);
+                    app.chosen = None;
                 }
             });
-            field(ui, &mut self.search, "搜尋名稱", 200.0, "搜尋");
-        });
+        } else {
+            self.top_of_images(ui, machine, docker, &unused);
+        }
         ui.horizontal(|ui| {
             let typed = field(ui, &mut self.to_pull, "例如 nginx:alpine", 300.0, "要下載的映像檔");
             let entered = typed.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
@@ -1153,23 +1614,19 @@ impl App {
                     self.start(&job, Work::Pull(name));
                 }
             });
+            if button(ui, Kind::Plain, "匯入…").on_hover_text("docker save 或這裡的「匯出」存的檔案").clicked()
+            {
+                (self.pick)(Pick::Image(machine.name.clone()));
+            }
         });
         self.all_news(ui, &machine.name);
-        let all = self.found(&docker.images, |image| image.names.join(" "));
         if all.is_empty() {
             dim(ui, if docker.images.is_empty() { "還沒有映像檔。" } else { "沒有符合的映像檔。" });
             return;
         }
         table(ui, "images", all.len(), |ui, number| {
             let Some(image) = number.map(|number| all[number]) else { return };
-            let id: String = image.id.trim_start_matches("sha256:").chars().take(12).collect();
-            let tags = tags_of(image);
-            let name = match (tags.first(), image.names.first()) {
-                (Some(tag), _) => tag.to_string(),
-                (None, Some(name)) => format!("{name}（{id}）"),
-                (None, None) => format!("沒有名稱（{id}）"),
-            };
-            let its = using(image);
+            let (id, name, its) = (id_of(image), name_of(image), using(image));
             let more = match image.names.len() {
                 0 | 1 => String::new(),
                 many => format!(" · 還有 {} 個名稱", many - 1),
@@ -1177,11 +1634,12 @@ impl App {
             let about = format!("{} · {}建立{more}", users(&its), ago(image.created));
             let picture = if image.names.is_empty() { Err(icon::IMAGE) } else { Ok(short(&name)) };
             let size = if image.size == 0 { "不到 1 MB".into() } else { gigabytes(image.size) };
-            let mut right = thing(ui, &image.id, picture, &name, &about, &size);
+            let right = thing(self, ui, &image.id, true, picture, [&name, &about, &size]);
+            let Some(mut right) = right else { return };
             let job = format!("{}/image:{id}", machine.name);
             right.add_enabled_ui(its.is_empty() && !self.jobs.contains_key(&job), |ui| {
                 if icon_button(ui, icon::DELETE, &format!("刪除 {name}…")).clicked() {
-                    let command = [vec!["docker", "image", "rm"], to_delete(image)].concat();
+                    let command = [vec!["docker", "image", "rm"], all_of(image)].concat();
                     self.question = Some(Question::Sure {
                         heading: format!("要刪除 {name} 嗎？"),
                         text: "自己建立的要重新建立才有，其他的可以再下載。".into(),
@@ -1191,14 +1649,43 @@ impl App {
                     });
                 }
             });
+            if icon_button(&mut right, icon::SAVE, &format!("匯出 {name}…")).clicked() {
+                self.export(&machine.name, &name, &all_of(image));
+            }
             if icon_button(&mut right, icon::COPY, &format!("複製 {name} 的名稱")).clicked() {
                 right.copy_text(name.clone());
             }
             if icon_button(&mut right, icon::START, &format!("用 {name} 新增容器")).clicked() {
-                let image = tags.first().map_or(id, |tag| tag.to_string());
+                let image = tags_of(image).first().map_or(id, |tag| tag.to_string());
                 self.to_run = ToRun { image, ..ToRun::default() };
                 self.page = Page::Run;
             }
+        });
+    }
+
+    fn export(&mut self, machine: &str, name: &str, all: &[&str]) {
+        let last = name.rsplit('/').next().unwrap_or(name);
+        (self.pick)(Pick::Save {
+            job: format!("{machine}/{NEW}{name}"),
+            name: for_windows(last, ".tar"),
+            what: name.into(),
+            args: ["docker", "save"].iter().chain(all).map(|word| word.to_string()).collect(),
+        });
+    }
+
+    fn top_of_images(&mut self, ui: &mut Ui, machine: &Machine, docker: &Docker, unused: &[&Image]) {
+        top(ui, "", "映像檔", count(format!("共 {} 個", docker.images.len())), |ui| {
+            ui.add_enabled_ui(!unused.is_empty(), |ui| {
+                if button(ui, Kind::Plain, "清理…").clicked() {
+                    let text = format!("會刪除沒有容器在用的 {} 個映像檔，和建立映像檔時留下的快取。自己建立的要重新建立，其他的可以再下載。", unused.len());
+                    let all: Vec<_> = unused.iter().flat_map(|image| all_of(image)).collect();
+                    let cache = order("清理", "正在清理…", &["docker", "builder", "prune", "--force"]);
+                    let heading = "要刪除沒在用的映像檔嗎？".into();
+                    self.delete_all(&machine.name, heading, text, &["image", "rm"], &all, Some(cache));
+                }
+            });
+            self.choose_button(ui, !docker.images.is_empty());
+            field(ui, &mut self.search, "搜尋名稱", 200.0, "搜尋");
         });
     }
 
@@ -1211,18 +1698,32 @@ impl App {
         let using =
             |name: &String| docker.containers.iter().filter(|its| its.volumes.contains(name)).collect::<Vec<_>>();
         let unused: Vec<_> = docker.volumes.iter().map(|its| &its.name).filter(|name| using(name).is_empty()).collect();
-        top(ui, false, "Volume", count(format!("共 {} 個", docker.volumes.len())), |ui| {
-            ui.add_enabled_ui(!unused.is_empty(), |ui| {
-                if button(ui, Kind::Plain, "清理…").clicked() {
-                    let text = format!("會刪除沒有容器在用的 {} 個 Volume 和裡面的檔案，救不回來。", unused.len());
-                    let all: Vec<_> = unused.iter().map(|name| name.as_str()).collect();
-                    self.clean(&machine.name, "要刪除沒在用的 Volume 嗎？", text, "volume", &all);
+        let all = self.found(&docker.volumes, |its| format!("{} {}", its.name, its.project));
+        let command = ["volume", "rm"];
+        if self.chosen.is_some() {
+            let can: Vec<_> = all.iter().filter(|its| using(&its.name).is_empty()).map(|its| &*its.name).collect();
+            self.top_of_chosen(ui, &can, |app, ui, names| {
+                if button(ui, Kind::Danger, "刪除…").clicked() {
+                    let text = format!("會刪除 {} 和裡面的檔案，救不回來。", some(names));
+                    let heading = format!("要刪除這 {} 個 Volume 嗎？", names.len());
+                    app.delete_all(&machine.name, heading, text, &command, names, None);
                 }
             });
-            field(ui, &mut self.search, "搜尋名稱", 200.0, "搜尋");
-        });
+        } else {
+            top(ui, "", "Volume", count(format!("共 {} 個", docker.volumes.len())), |ui| {
+                ui.add_enabled_ui(!unused.is_empty(), |ui| {
+                    if button(ui, Kind::Plain, "清理…").clicked() {
+                        let text = format!("會刪除沒有容器在用的 {} 個 Volume 和裡面的檔案，救不回來。", unused.len());
+                        let all: Vec<_> = unused.iter().map(|name| name.as_str()).collect();
+                        let heading = "要刪除沒在用的 Volume 嗎？".into();
+                        self.delete_all(&machine.name, heading, text, &command, &all, None);
+                    }
+                });
+                self.choose_button(ui, !unused.is_empty());
+                field(ui, &mut self.search, "搜尋名稱", 200.0, "搜尋");
+            });
+        }
         self.all_news(ui, &machine.name);
-        let all = self.found(&docker.volumes, |its| format!("{} {}", its.name, its.project));
         if all.is_empty() {
             let none = "還沒有 Volume。它是容器放資料的地方，容器刪掉後還會在。";
             dim(ui, if docker.volumes.is_empty() { none } else { "沒有符合的 Volume。" });
@@ -1238,7 +1739,8 @@ impl App {
                 None => "計算中",
             };
             let about = format!("{}{of}", users(&its));
-            let mut right = thing(ui, name, Err(icon::VOLUME), name, &about, size);
+            let right = thing(self, ui, name, its.is_empty(), Err(icon::VOLUME), [name, &about, size]);
+            let Some(mut right) = right else { return };
             let job = format!("{}/volume:{name}", machine.name);
             right.add_enabled_ui(its.is_empty() && !self.jobs.contains_key(&job), |ui| {
                 if icon_button(ui, icon::DELETE, &format!("刪除 {name}…")).clicked() {
@@ -1272,18 +1774,33 @@ impl App {
         let own = |name: &String| !BUILT_IN.contains(&name.as_str());
         let names = docker.networks.iter().map(|its| &its.name);
         let unused: Vec<_> = names.filter(|name| own(name) && using(name).is_empty()).collect();
-        top(ui, false, "網路", count(format!("共 {} 個", docker.networks.len())), |ui| {
-            ui.add_enabled_ui(!unused.is_empty(), |ui| {
-                if button(ui, Kind::Plain, "清理…").clicked() {
-                    let text = format!("會刪除沒有容器在用的 {} 個網路。Docker 內建的會留著。", unused.len());
-                    let all: Vec<_> = unused.iter().map(|name| name.as_str()).collect();
-                    self.clean(&machine.name, "要刪除沒在用的網路嗎？", text, "network", &all);
+        let all = self.found(&docker.networks, |its| format!("{} {}", its.name, its.project));
+        let command = ["network", "rm"];
+        if self.chosen.is_some() {
+            let can = all.iter().map(|its| &its.name).filter(|name| own(name) && using(name).is_empty());
+            let can: Vec<_> = can.map(String::as_str).collect();
+            self.top_of_chosen(ui, &can, |app, ui, names| {
+                if button(ui, Kind::Danger, "刪除…").clicked() {
+                    let text = format!("會刪除 {}。用到的 Compose 專案下次啟動時會再建立。", some(names));
+                    let heading = format!("要刪除這 {} 個網路嗎？", names.len());
+                    app.delete_all(&machine.name, heading, text, &command, names, None);
                 }
             });
-            field(ui, &mut self.search, "搜尋名稱", 200.0, "搜尋");
-        });
+        } else {
+            top(ui, "", "網路", count(format!("共 {} 個", docker.networks.len())), |ui| {
+                ui.add_enabled_ui(!unused.is_empty(), |ui| {
+                    if button(ui, Kind::Plain, "清理…").clicked() {
+                        let text = format!("會刪除沒有容器在用的 {} 個網路。Docker 內建的會留著。", unused.len());
+                        let all: Vec<_> = unused.iter().map(|name| name.as_str()).collect();
+                        let heading = "要刪除沒在用的網路嗎？".into();
+                        self.delete_all(&machine.name, heading, text, &command, &all, None);
+                    }
+                });
+                self.choose_button(ui, !unused.is_empty());
+                field(ui, &mut self.search, "搜尋名稱", 200.0, "搜尋");
+            });
+        }
         self.all_news(ui, &machine.name);
-        let all = self.found(&docker.networks, |its| format!("{} {}", its.name, its.project));
         if all.is_empty() {
             dim(ui, "沒有符合的網路。");
             return;
@@ -1293,9 +1810,11 @@ impl App {
             let (name, its) = (&network.name, using(&network.name));
             let subnet = if network.subnet.is_empty() { String::new() } else { format!(" · {}", network.subnet) };
             let about = format!("{} · {}{subnet}", users(&its), network.driver);
-            let mut right = thing(ui, name, Err(icon::NETWORK), name, &about, if own(name) { "" } else { "內建" });
+            let (own, kind) = (own(name), if own(name) { "" } else { "內建" });
+            let can = own && its.is_empty();
+            let Some(mut right) = thing(self, ui, name, can, Err(icon::NETWORK), [name, &about, kind]) else { return };
             let job = format!("{}/network:{name}", machine.name);
-            if !own(name) {
+            if !own {
                 return;
             }
             right.add_enabled_ui(its.is_empty() && !self.jobs.contains_key(&job), |ui| {
@@ -1338,6 +1857,52 @@ impl App {
                 }
             });
         });
+    }
+}
+
+/// What something writes. Returns whether to ask for it again.
+fn tail(ui: &mut Ui, wanted: &mut String, feed: &Feed<Tail>, id: &str) -> bool {
+    let tail = feed.seen.lock().expect("no thread panics");
+    if let Some(why) = feed.failure().and_then(|notice| notice.say("")) {
+        let again = card(ui, |ui| {
+            problem(ui, &why);
+            button(ui, Kind::Plain, "再試一次").clicked()
+        });
+        if again || tail.lines.is_empty() {
+            return again;
+        }
+    }
+    ui.horizontal(|ui| {
+        field(ui, wanted, "在記錄裡找", 260.0, "在記錄裡找");
+        if tail.lines.len() == Tail::LINES {
+            dim(ui, format!("只留最後 {} 行", Tail::LINES));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_enabled_ui(!tail.lines.is_empty(), |ui| {
+                if button_with(ui, Kind::Plain, icon::COPY, "全部複製").clicked() {
+                    ui.copy_text(tail.lines.iter().map(|line| format!("{line}\n")).collect());
+                }
+            });
+        });
+    });
+    let search = wanted.trim().to_lowercase();
+    if search.is_empty() {
+        // It takes a moment to ask, and Docker does not say that there is nothing.
+        let wait = !feed.ended() && feed.since.elapsed() < Duration::from_secs(5);
+        log_text(ui, id, if wait { "正在讀取…" } else { NO_LOG }, tail.lines.len(), |number| &tail.lines[number]);
+        return false;
+    }
+    let found: Vec<_> = tail.lines.iter().filter(|line| line.to_lowercase().contains(&search)).collect();
+    log_text(ui, (id, "found"), "沒有符合的記錄。", found.len(), |number| found[number]);
+    false
+}
+
+fn size_of(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let unit = (0..3).find(|unit| bytes >> (10 * (unit + 1)) == 0).unwrap_or(3);
+    match unit {
+        0 => format!("{bytes} B"),
+        _ => format!("{:.1} {}", bytes as f64 / f64::from(1 << (10 * unit)), UNITS[unit]),
     }
 }
 

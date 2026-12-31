@@ -1,16 +1,18 @@
 //! What the window knows, and what happens when the user wants something.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, Layout, Panel, RichText, Ui, vec2};
 
-use crate::docker::{Show, Sort, ToRun};
+use crate::docker::{BUILDS, Show, Sort, ToRun};
 use crate::host::{
-    self, About, Computer, Container, DOCKER_SYSTEM, Docker, Feed, Host, ITSELF, Machine, Message, New, Notice, Power,
+    self, About, Computer, Container, Docker, Feed, Host, ITSELF, Inside, Machine, Message, New, Notice, Power,
     SYSTEMS, Size, Tail, Work, system_name,
 };
 use crate::look::{self, GAP, Kind, button, button_with, choice, dim, entry, icon, icon_button, look};
@@ -26,6 +28,8 @@ pub enum Page {
     Container(String),
     /// The logs of a project of Compose.
     Project(String),
+    /// What was written when an image was made, by its id and its name.
+    Build(String, String),
     /// A container that is not there yet.
     Run,
     New,
@@ -48,10 +52,11 @@ pub enum Shelf {
     Images,
     Volumes,
     Networks,
+    Builds,
 }
 
 impl Shelf {
-    const ALL: [Self; 4] = [Self::Containers, Self::Images, Self::Volumes, Self::Networks];
+    const ALL: [Self; 5] = [Self::Containers, Self::Images, Self::Volumes, Self::Networks, Self::Builds];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -59,6 +64,7 @@ impl Shelf {
             Self::Images => "映像檔",
             Self::Volumes => "Volume",
             Self::Networks => "網路",
+            Self::Builds => "建置",
         }
     }
 
@@ -68,15 +74,18 @@ impl Shelf {
             Self::Images => icon::IMAGE,
             Self::Volumes => icon::VOLUME,
             Self::Networks => icon::NETWORK,
+            Self::Builds => icon::BUILD,
         }
     }
 
-    fn count(self, docker: &Docker) -> usize {
+    fn count(self, docker: &Docker) -> Option<usize> {
         match self {
-            Self::Containers => docker.containers.len(),
-            Self::Images => docker.images.len(),
-            Self::Volumes => docker.volumes.len(),
-            Self::Networks => docker.networks.len(),
+            Self::Containers => Some(docker.containers.len()),
+            Self::Images => Some(docker.images.len()),
+            Self::Volumes => Some(docker.volumes.len()),
+            Self::Networks => Some(docker.networks.len()),
+            // Docker does not tell when there is a new one.
+            Self::Builds => None,
         }
     }
 }
@@ -86,7 +95,16 @@ impl Shelf {
 pub enum View {
     Log,
     Info,
+    Files,
     Usage,
+}
+
+/// What is in a container at a path.
+pub struct LookInside {
+    /// The id of the container, and the path.
+    place: (String, String),
+    pub feed: Feed<Vec<u8>>,
+    pub seen: OnceCell<Option<Rc<Inside>>>,
 }
 
 /// What is being done with a machine, or with vm.exe itself.
@@ -112,6 +130,21 @@ pub enum Pick {
     ScriptFor(String),
     QemuFolder,
     QemuZip,
+    /// An image, for this machine.
+    Image(String),
+    /// Where to put what a command in this job writes, and how that is to be called.
+    Save {
+        job: String,
+        name: String,
+        what: String,
+        args: Vec<String>,
+    },
+    /// A file for this folder of a container.
+    FileFor {
+        job: String,
+        container: String,
+        folder: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -183,6 +216,13 @@ pub struct App {
     pub container_logs: Option<(Vec<String>, Feed<Tail>)>,
     /// What Docker knows about a container, by its id and its state.
     pub inspected: Option<(String, Feed<Vec<u8>>)>,
+    pub inside: Option<LookInside>,
+    /// The folder or file of the container that is shown.
+    pub path: String,
+    /// What buildx remembers, for as long as there are so many images.
+    pub builds: Option<(usize, Feed<Vec<u8>>)>,
+    /// What it wrote, by the id of the build.
+    pub build_log: Option<(String, Feed<Tail>)>,
     /// How big the volumes are, for as long as there are so many.
     pub sizes: Option<(usize, Feed<Vec<u8>>)>,
     pub view: View,
@@ -193,6 +233,8 @@ pub struct App {
     pub search_log: String,
     /// The projects of Compose whose containers are not shown.
     pub closed: BTreeSet<String>,
+    /// The ids of what the user chose in the table that is shown. None as long as nothing is being chosen.
+    pub chosen: Option<BTreeSet<String>>,
     pub to_run: ToRun,
     pub to_pull: String,
     pub editor: Option<PathBuf>,
@@ -237,6 +279,10 @@ impl App {
             used: BTreeMap::new(),
             container_logs: None,
             inspected: None,
+            inside: None,
+            path: "/".into(),
+            builds: None,
+            build_log: None,
             sizes: None,
             view: View::Log,
             show: Show::All,
@@ -244,6 +290,7 @@ impl App {
             search: String::new(),
             search_log: String::new(),
             closed: BTreeSet::new(),
+            chosen: None,
             to_run: ToRun::default(),
             to_pull: String::new(),
             editor: host::editor(),
@@ -281,6 +328,9 @@ impl App {
                 Pick::ScriptForNew => self.new.script = path,
                 Pick::ScriptFor(machine) => self.start(&machine, Work::Init(path)),
                 Pick::QemuFolder | Pick::QemuZip => self.start(ITSELF, Work::Qemu(path)),
+                Pick::Image(machine) => self.bring_image(&machine, path.into()),
+                Pick::Save { job, what, args, .. } => self.save(&job, what, args, path.into()),
+                Pick::FileFor { job, container, folder } => self.bring_file(&job, &container, &folder, path.into()),
             }
         }
     }
@@ -319,7 +369,7 @@ impl App {
 
     /// The machine whose Docker is shown, or the one that could have it.
     pub fn docker_machine(&self) -> Option<&Machine> {
-        let can = || self.machines.iter().flatten().filter(|its| its.system == DOCKER_SYSTEM);
+        let can = || self.machines.iter().flatten();
         let chosen = can().find(|its| self.docker_of.as_ref() == Some(&its.name));
         let on = || can().find(|its| its.docker && its.power == Power::On);
         chosen.or_else(on).or_else(|| can().find(|its| its.docker)).or_else(|| can().next())
@@ -350,6 +400,7 @@ impl App {
         }
         let Some((machine, docker)) = machine.zip(self.docker()) else {
             (self.container_logs, self.inspected, self.sizes) = (None, None, None);
+            (self.inside, self.builds, self.build_log) = (None, None, None);
             return;
         };
         if self.seen.as_ref().is_none_or(|seen| !Arc::ptr_eq(seen, &docker)) {
@@ -378,6 +429,24 @@ impl App {
         if self.inspected.as_ref().map(|(state, _)| state) != state.as_ref() {
             let feed = about.map(|its| self.host.answer(&machine, &["docker", "inspect", &its.id]));
             self.inspected = state.zip(feed);
+        }
+        let place = shown.first().filter(|its| self.view == View::Files && its.runs());
+        let place = place.map(|its| (its.id.clone(), self.path.clone()));
+        if self.inside.as_ref().map(|its| &its.place) != place.as_ref() {
+            let look = |place: (String, String)| {
+                let feed = self.host.look_inside(&machine, &place.0, &place.1);
+                LookInside { place, feed, seen: OnceCell::new() }
+            };
+            self.inside = place.map(look);
+        }
+        let images = (self.page == Page::Docker(Shelf::Builds)).then_some(docker.images.len());
+        if self.builds.as_ref().map(|(count, _)| *count) != images {
+            let ask = || self.host.answer(&machine, &["docker", "buildx", "history", "ls", "--format", "json"]);
+            self.builds = images.map(|count| (count, ask()));
+        }
+        let build = if let Page::Build(id, _) = &self.page { Some(id.clone()) } else { None };
+        if self.build_log.as_ref().map(|(id, _)| id) != build.as_ref() {
+            self.build_log = build.map(|id| (id.clone(), self.host.log_of_build(&machine, &id)));
         }
         let volumes = (self.page == Page::Docker(Shelf::Volumes)).then_some(docker.volumes.len());
         if self.sizes.as_ref().map(|(count, _)| *count) != volumes {
@@ -412,7 +481,10 @@ impl App {
 
     fn done(&mut self, machine: String, done: Result<(), Notice>) {
         let Some(job) = self.jobs.remove(&machine) else { return };
-        self.inspected = None;
+        (self.inspected, self.inside) = (None, None);
+        if job.all.iter().any(|work| matches!(work, Work::Order(order) if order.what == BUILDS)) {
+            self.builds = None;
+        }
         if machine == ITSELF {
             self.newest = done.is_ok() && job.all == [Work::Update];
         }
@@ -508,6 +580,7 @@ impl App {
         match self.find(name) {
             Some(machine) if machine.power == Power::Full => ("C 槽滿了，暫停中".into(), Some(look.warn)),
             Some(machine) if machine.init == "running" => ("正在執行初始化腳本".into(), Some(look.accent)),
+            Some(machine) if machine.power == Power::Starting => ("正在開機".into(), Some(look.accent)),
             Some(machine) if machine.power == Power::On => ("執行中".into(), Some(look.good)),
             _ => ("已關機".into(), None),
         }
@@ -517,6 +590,9 @@ impl App {
         self.hear();
         self.look_at_computer(ui);
         self.follow_docker();
+        if !matches!(self.page, Page::Docker(_)) {
+            self.chosen = None;
+        }
         let colors = look(ui);
         let side = egui::Frame::new().fill(colors.side).inner_margin(egui::Margin::symmetric(10, 12));
         Panel::left("machines").exact_size(248.0).resizable(false).show_separator_line(false).frame(side).show_inside(
@@ -534,6 +610,7 @@ impl App {
                 Page::Docker(shelf) => self.docker_page(ui, shelf),
                 Page::Container(id) => self.container_page(ui, &id),
                 Page::Project(name) => self.project_page(ui, &name),
+                Page::Build(id, name) => self.build_page(ui, &id, &name),
                 Page::Run => self.run_page(ui),
                 Page::New => self.new_page(ui),
                 Page::Settings => self.settings_page(ui),
@@ -598,7 +675,12 @@ impl App {
             ui.add_space(GAP);
             let rest = ui.available_size();
             ui.allocate_ui_with_layout(rest, Layout::top_down(Align::Min), |ui| {
-                egui::ScrollArea::vertical().id_salt("list").auto_shrink(false).show(ui, |ui| self.list(ui));
+                let area = egui::ScrollArea::vertical().id_salt("list").auto_shrink(false);
+                let out = area.show(ui, |ui| self.list(ui));
+                if out.content_size.y > out.inner_rect.height() + 1.0 {
+                    let y = out.inner_rect.bottom() + GAP / 2.0;
+                    ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0_f32, look(ui).line));
+                }
             });
         });
     }
@@ -654,11 +736,13 @@ impl App {
             let open = match &self.page {
                 Page::Docker(open) => *open == shelf,
                 Page::Container(_) | Page::Project(_) | Page::Run => shelf == Shelf::Containers,
+                Page::Build(..) => shelf == Shelf::Builds,
                 _ => false,
             };
-            let count = docker.as_ref().map(|docker| shelf.count(docker));
+            let count = docker.as_ref().and_then(|docker| shelf.count(docker));
             if look::shelf(ui, shelf.icon(), shelf.name(), count, open).clicked() {
                 self.search.clear();
+                self.chosen = None;
                 self.page = Page::Docker(shelf);
             }
         }
@@ -779,8 +863,9 @@ impl App {
                 self.start(&name, work);
             }
         });
+        let open = |ui: &mut Ui| button_with(ui, Kind::Main, icon::SHELL, "開啟終端機").clicked();
         if on
-            && button_with(ui, Kind::Main, icon::SHELL, "開啟終端機").clicked()
+            && ui.add_enabled_ui(machine.power != Power::Starting, open).inner
             && let Err(why) = host::open_shell(&self.host.program, &name, None)
         {
             let text = format!("沒辦法開啟終端機：{why}");

@@ -155,7 +155,7 @@ func cpuTime(process windows.Handle) (time.Duration, error) {
 func (q *qemuSeen) close() { windows.CloseHandle(q.process) }
 
 func (q *qemuSeen) describe(m *Machine, s *status) {
-	s.State, s.Drive = "running", m.drive()
+	s.State, s.Ready, s.Drive = "running", m.ready(), m.drive()
 	if worked, err := cpuTime(q.process); err == nil {
 		now := time.Now()
 		if passed := now.Sub(q.looked); passed > 0 {
@@ -165,6 +165,7 @@ func (q *qemuSeen) describe(m *Machine, s *status) {
 	}
 	s.HeldMB, _ = workingSetMB(q.process)
 	s.Ports, _ = m.readPorts()
+	s.Names = m.hasNames()
 	if q.cpus == 0 {
 		if cpus, memoryMB, err := m.startedWith(); err == nil {
 			q.cpus, q.memoryMB = cpus, memoryMB

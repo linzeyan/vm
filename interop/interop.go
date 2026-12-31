@@ -25,6 +25,34 @@ const Watch = "--watch"
 // Install makes vm-run install itself as the service that answers at the Line.
 const Install = "--install"
 
+// ShowFiles makes vm-run print Files: what is at a path, for the process with that number. A container has files of its own.
+const ShowFiles = "--files"
+
+// Files is a folder with what is in it, or a file.
+type Files struct {
+	Path    string  `json:"path"`
+	Folder  bool    `json:"folder"`
+	Entries []File  `json:"entries"`
+	Bytes   int64   `json:"bytes"`
+	Text    *string `json:"text"` // the first MostText of a file, or null for a folder and what is not text
+}
+
+const MostText = 1 << 20
+
+type File struct {
+	Name    string `json:"name"`
+	Kind    string `json:"kind"` // of what a link leads to
+	To      string `json:"to"`   // where a link leads
+	Bytes   int64  `json:"bytes"`
+	Changed int64  `json:"changed"` // Unix time
+}
+
+const (
+	AFolder = "folder"
+	AFile   = "file"
+	Neither = "other"
+)
+
 // Line is in the machine, a serial line to vm.exe. Through it vm.exe sends a port for each login, one on every line, and
 // the machine connects to that port of Windows.
 const Line = "/dev/virtio-ports/" + LineName
