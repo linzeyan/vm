@@ -638,6 +638,13 @@ def login_shell():
     vm("shell", VM, f"sudo chsh -s /bin/bash {USER}")
 
 
+def regression_fb20261231c_groups_of_an_init_script():
+    group = f"late{int(time.time())}"  # a new one each time, the machine may be kept
+    write(f"{HOME}/init/group.sh", f"sudo groupadd {group}\nsudo usermod -aG {group} $USER\n")
+    out = vm("init", VM, f"{WINDOWS_HOME}\\init\\group.sh", "--", "id -nG")
+    check("the command after an init script has the groups that the script added", out[0] == 0 and group in out[1].split(), out)
+
+
 def programs():
     """What VDITerm uses."""
     code, out, seen = notices("ls")
@@ -893,6 +900,7 @@ def main():
     write(f"{HOME}/init/other.sh", "echo other > ~/other\n")
     out = vm("init", VM, f"{WINDOWS_HOME}\\init\\other.sh", "--", "cat", f"/home/{USER}/other")
     check("vm init takes another script, and a command for after it", out[:2] == (0, "other"), out)
+    regression_fb20261231c_groups_of_an_init_script()
     write(f"{HOME}/init/quiet.sh", "echo start >> ~/quiet\nsleep 15\necho end >> ~/quiet\n")
     helper = tasks("vm-e2e.exe")
     cut = subprocess.Popen([EXE, "init", VM, f"{WINDOWS_HOME}\\init\\quiet.sh"], env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

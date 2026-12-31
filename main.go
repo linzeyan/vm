@@ -286,6 +286,12 @@ func startAndInit(m *Machine, script *initScript, command []string) (int, error)
 		tell("done", "the init script is done")
 	}
 	if len(command) > 0 {
+		if script != nil {
+			if client, err = m.waitForLogin(); err != nil {
+				return 1, err
+			}
+			defer client.Close()
+		}
 		return m.shell(client, commandLine(command), os.Stdin, os.Stdout)
 	}
 	tell("done", "open a shell with: vm shell %s", m.Name)
