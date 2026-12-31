@@ -1,5 +1,5 @@
 // handles writes down how many handles of each type every QEMU has, whenever that changes, until its input ends.
-// When one gets 200 more within 5 minutes, it also writes what its handles are. ../watch.py starts it.
+// When one gets 200 more within 5 minutes, those of the registry not counted, it also writes what its handles are. ../watch.py starts it.
 package main
 
 import (
@@ -82,15 +82,15 @@ func (m *machine) look(pid uint32, handles []entry, names map[uint16]string) {
 		say("QEMU %d has %d: %s", pid, len(handles), strings.Join(changes, " "))
 	}
 
-	now := time.Now()
+	count, now := len(handles)-types["Key"], time.Now()
 	if now.Sub(m.since) < boot {
 		return
 	}
-	m.seen = slices.DeleteFunc(append(m.seen, sample{now, len(handles)}), func(s sample) bool { return now.Sub(s.at) > window })
+	m.seen = slices.DeleteFunc(append(m.seen, sample{now, count}), func(s sample) bool { return now.Sub(s.at) > window })
 	least := slices.MinFunc(m.seen, func(a, b sample) int { return cmp.Compare(a.count, b.count) })
-	if more := len(handles) - least.count; more >= jump {
+	if more := count - least.count; more >= jump {
 		say("JUMP: QEMU %d got %d more within %.0f s. Most of its %d are: %s", pid, more, now.Sub(least.at).Seconds(), len(handles), describe(pid, handles, names))
-		m.seen = []sample{{now, len(handles)}}
+		m.seen = []sample{{now, count}}
 	}
 }
 
