@@ -75,7 +75,7 @@ vm version
 - **映像檔、Volume、網路**：誰在用、多大；下載映像檔、刪除、清理沒在用的。映像檔可以匯出成一個檔案，再匯入別台。
 - **建置**：`docker build` 和 `docker compose build` 的結果、花多久和過程。
 
-`vm docker dev off` 會停掉所有容器，開機也不再啟動；容器和資料都留著，再 `on` 就回來。Windows 這邊沒有 `docker` 指令，用 `vm run dev docker ps` 或 VM 的終端機。
+`vm docker dev off` 只停掉服務和所有容器，開機也不再啟動。下載的檔案、容器和資料都留著，再 `on` 不用重新下載。Windows 這邊沒有 `docker` 指令，用 `vm run dev docker ps` 或 VM 的終端機。
 
 ## Kubernetes
 
@@ -108,7 +108,7 @@ vm cluster kube rm                                   刪除叢集，見下面
 - **服務、節點**：打開服務的網頁；每個節點的狀態、位址和規格。
 - **套用 YAML**：選一個檔案，等於 `kubectl apply`。
 
-`vm kubernetes dev off` 會停掉所有 Pod，開機也不再啟動；建立過的東西都留著，再 `on` 就回來。
+`vm kubernetes dev off` 只停掉服務和所有 Pod，開機也不再啟動。下載的檔案和建立過的東西都留著，再 `on` 不用重新下載。
 
 ## 系統
 
@@ -225,7 +225,7 @@ wslpath -w .                                轉換路徑，-u 是反方向
 
 指令最前面加 `--json`，例如 `vm --json ls`。`ls` 和 `port` 在 stdout 輸出 JSON；stderr 每一行是一個 JSON 物件，回報進度和錯誤。[VDITerm](https://github.com/linzeyan/VDITerm) 的虛擬機功能就是這樣用的。
 
-`vm --json ls` 是陣列，每台一個物件：`name`、`system`（`--os` 的值）、`state`（`stopped`、`running`、`waiting for disk space`）、`cpus`、`memoryMB`、`usedGB`、`diskGB`、`drive`（沒掛上就是空字串）、`ready`（開著，而且已經登入得進去）、`resized`（CPU 或記憶體改了，下次開機才生效）、`init`（初始化腳本：`running`、`unfinished`、`done`，沒有腳本就是空字串）、`docker`（Docker 有沒有啟用）、`kubernetes`（Kubernetes 的管理端在不在這台，單獨一台或叢集都算）、`cluster`（屬於哪個叢集，沒有就是空字串）、`madeForCluster`（是不是為叢集新增的，刪除叢集時會一起刪）。
+`vm --json ls` 是陣列，每台一個物件：`name`、`system`（`--os` 的值）、`state`（`stopped`、`running`、`waiting for disk space`）、`cpus`、`memoryMB`、`usedGB`、`diskGB`、`drive`（沒掛上就是空字串）、`ready`（開著，而且已經登入得進去）、`resized`（CPU 或記憶體改了，下次開機才生效）、`init`（初始化腳本：`running`、`unfinished`、`done`，沒有腳本就是空字串）、`docker`（Docker 有沒有啟用）、`dockerInstalled`（Docker 有沒有裝在裡面，停用後還在）、`kubernetes`（Kubernetes 的管理端在不在這台，單獨一台或叢集都算）、`kubernetesInstalled`（Kubernetes 有沒有裝在裡面，停用後還在）、`cluster`（屬於哪個叢集，沒有就是空字串）、`madeForCluster`（是不是為叢集新增的，刪除叢集時會一起刪）。
 
 另外還有：`user`、`script`（初始化腳本在 Windows 的路徑，沒有就是空字串）、`folder`（放這台所有檔案的資料夾）。
 
@@ -259,7 +259,7 @@ stderr 每行一個物件：`event`、`text`（英文說明）。`downloading` �
 
 | `event` | 意思 |
 |---|---|
-| `downloading`、`starting`、`hangs`、`init`、`docker`、`creating`、`kubernetes`、`pulling`、`compacting`、`waiting` | 正在做什麼。`docker` 是正在安裝，也有 `percent`。`creating` 是正在為叢集新增一台，`kubernetes` 是正在設定一台。`waiting` 是在等別的 vm 指令 |
+| `downloading`、`starting`、`hangs`、`init`、`docker`、`creating`、`kubernetes`、`pulling`、`compacting`、`waiting` | 正在做什麼。`docker` 是正在安裝，也有 `percent`；已經裝好、只要啟動時，`docker` 和 `kubernetes` 的 `code` 是 `start`。`creating` 是正在為叢集新增一台，`kubernetes` 是正在設定一台。`waiting` 是在等別的 vm 指令 |
 | `ready`、`done`、`resized`、`off`、`unfinished` | 做完了，或補充說明。`unfinished` 是初始化腳本還沒做完 |
 | `warning` | 有一部分不能用，但會繼續 |
 | `error` | 失敗，是最後一行 |

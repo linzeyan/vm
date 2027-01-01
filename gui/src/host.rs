@@ -85,10 +85,13 @@ pub struct Machine {
     pub ports: Vec<Port>,
     /// Whether the user switched Docker on.
     pub docker: bool,
+    /// Whether it is there, also when it is switched off.
+    pub docker_installed: bool,
     /// Whether names like web.localhost lead to its containers.
     pub names: bool,
     /// Whether the server of a Kubernetes is in it.
     pub kubernetes: bool,
+    pub kubernetes_installed: bool,
     /// The cluster that it belongs to, or nothing.
     pub cluster: String,
     /// Whether it is deleted together with the cluster.
@@ -132,8 +135,10 @@ pub fn read_machines(json: &str) -> Option<Vec<Machine>> {
             held: number("heldMB").unwrap_or(0),
             ports: m["ports"].as_array().into_iter().flatten().map(read_port).collect::<Option<_>>()?,
             docker: m["docker"].as_bool()?,
+            docker_installed: m["dockerInstalled"].as_bool()?,
             names: m["names"] == true,
             kubernetes: m["kubernetes"].as_bool()?,
+            kubernetes_installed: m["kubernetesInstalled"].as_bool()?,
             cluster: text("cluster")?,
             made: m["madeForCluster"].as_bool()?,
         })
@@ -559,7 +564,9 @@ impl Notice {
             ("compacting", _) => "正在把沒在用的硬碟空間還給 Windows…".into(),
             ("waiting", _) => "別的 vm 指令正在用這台，等它做完…".into(),
             ("init", _) => "正在執行初始化腳本…".into(),
+            ("docker", "start") => "正在啟動 Docker…".into(),
             ("docker", _) => "正在安裝 Docker…".into(),
+            ("kubernetes", "start") => "正在啟動 Kubernetes…".into(),
             ("kubernetes", _) => "正在安裝 Kubernetes…".into(),
             ("creating", _) => format!("正在建立 {}…", first.strip_prefix("creating ").unwrap_or(first)),
             ("pulling", image) => format!("正在下載 {image}…"),

@@ -76,11 +76,11 @@ printf '%s\n' "$*" >>asked
 "#;
 
 const RUNNING: &str = r#"{"name":"dev","system":"ubuntu","state":"running","cpus":4,"memoryMB":4096,"usedGB":12.34,"diskGB":40,"drive":"V:",
-"ready":true,"resized":false,"init":"done","docker":false,"kubernetes":false,"cluster":"","madeForCluster":false,"user":"me","script":"C:\\Users\\me\\setup.sh","folder":"FOLDER","load":37,"heldMB":2650,"ports":[
+"ready":true,"resized":false,"init":"done","docker":false,"dockerInstalled":false,"kubernetes":false,"kubernetesInstalled":false,"cluster":"","madeForCluster":false,"user":"me","script":"C:\\Users\\me\\setup.sh","folder":"FOLDER","load":37,"heldMB":2650,"ports":[
 {"windows":3000,"machine":3000,"problem":"","added":false},{"windows":8080,"machine":80,"problem":"","added":true},
 {"windows":5432,"machine":5432,"problem":"in use or reserved on Windows","added":false}]}"#;
 const STOPPED: &str = r#"{"name":"build","system":"debian","state":"stopped","cpus":2,"memoryMB":2048,"usedGB":1.9,"diskGB":20,"drive":"",
-"ready":false,"resized":false,"init":"","docker":false,"kubernetes":false,"cluster":"","madeForCluster":false,"user":"dev","script":"","folder":"FOLDER","ports":[]}"#;
+"ready":false,"resized":false,"init":"","docker":false,"dockerInstalled":false,"kubernetes":false,"kubernetesInstalled":false,"cluster":"","madeForCluster":false,"user":"dev","script":"","folder":"FOLDER","ports":[]}"#;
 
 const CONTAINERS: &str = r#"{"on":true,"containers":[
 {"id":"aaa","name":"db","project":"","service":"","image":"postgres:18","imageID":"i2","created":1767000000,"state":"exited","exitCode":137,"load":0,"heldMB":0,"ports":[],"volumes":[],"networks":["bridge"],"address":"","pod":""},
@@ -723,7 +723,8 @@ fn a_flood_of_news_wakes_the_program_once() {
     assert!(wake.is_due() && !wake.is_due() && wake.next().is_none());
 }
 
-const WITH_DOCKER: (&str, &str) = ("\"docker\":false", "\"docker\":true,\"names\":true");
+const WITH_DOCKER: (&str, &str) =
+    ("\"docker\":false,\"dockerInstalled\":false", "\"docker\":true,\"dockerInstalled\":true,\"names\":true");
 
 fn docker_is_seen(app: &App) -> bool {
     app.docker().is_some()
@@ -1284,7 +1285,7 @@ fn a_container_without_ports_is_reached_by_its_name() {
     let mut window = with_containers(&fake);
     window.get_by_label("用瀏覽器開啟 localhost:8080");
     window.get_by_label("用瀏覽器開啟 api.shop.localhost");
-    fake.machines(&[&RUNNING.replace(WITH_DOCKER.0, "\"docker\":true")]);
+    fake.machines(&[&RUNNING.replace(WITH_DOCKER.0, "\"docker\":true,\"dockerInstalled\":true")]);
     until(&mut window, |app| app.machines.iter().flatten().all(|its| !its.names));
     assert!(window.query_by_label("用瀏覽器開啟 api.shop.localhost").is_none(), "another machine has port 80");
     click(&mut window, "shop-api-1");
@@ -1547,7 +1548,7 @@ fn the_switch_at_the_top_of_each_docker_page_switches_docker() {
     fake.put("go", "");
     idle(&mut window);
     assert_eq!(switch_is(&window, SWITCH), (false, true), "it does not go back until vm.exe tells of it");
-    window.get_by_label("在 dev 啟用 Docker");
+    window.get_by_label("dev 的 Docker 已停用");
 
     fs::remove_file(fake.folder.join("go")).unwrap();
     click(&mut window, SWITCH);
@@ -1574,8 +1575,44 @@ fn the_switch_at_the_top_switches_kubernetes_in_one_machine() {
     click(&mut window, "停用");
     idle(&mut window);
     assert_eq!(switch_is(&window, SWITCH), (false, true));
-    window.get_by_label("在 dev 啟用 Kubernetes");
+    window.get_by_label("dev 的 Kubernetes 已停用");
     assert_eq!(fake.asked(), ["kubernetes dev on", "kubernetes dev off"]);
+}
+
+/// Switching off only stops them. "The first time" would mean that they are gone.
+#[test]
+fn what_is_switched_off_need_not_be_downloaded_again() {
+    let fake = Fake::new();
+    let dev = |from: &str, to: &str| RUNNING.replace(from, to);
+    let (kept, docker, kubernetes) = ("不用再下載", "\"dockerInstalled\":false", "\"kubernetesInstalled\":false");
+    fake.machines(&[&dev(docker, "\"dockerInstalled\":true").replace(kubernetes, "\"kubernetesInstalled\":true")]);
+    let mut window = fake.open();
+    until(&mut window, |app| app.machines.is_some());
+    let pages = [
+        (Page::Docker(Shelf::Containers), "dev 的 Docker 已停用"),
+        (Page::Kube(Part::Workloads), "dev 的 Kubernetes 已停用"),
+    ];
+    for (page, title) in pages {
+        go(&mut window, page);
+        window.get_by_label(title);
+        window.get_by_label_contains(kept);
+        assert!(window.query_by_label_contains("第一次").is_none());
+    }
+    window.get_by_label_contains("Docker 會一起啟用。");
+    go(&mut window, Page::Machine("dev".into(), Tab::Settings));
+    assert_eq!(window.get_all_by_label_contains(kept).count(), 2);
+
+    for (from, size) in [("", "約 230 MB"), (docker, "約 120 MB"), (kubernetes, "約 110 MB")] {
+        fake.machines(&[&dev(from, &from.replace("false", "true"))]);
+        go(&mut window, Page::Kube(Part::Workloads));
+        let shown = |app: &App| {
+            let its = &app.machines.as_ref().unwrap()[0];
+            (its.docker_installed, its.kubernetes_installed) == (from == docker, from == kubernetes)
+        };
+        until(&mut window, shown);
+        window.run_steps(2);
+        window.get_by_label_contains(size);
+    }
 }
 
 #[test]
@@ -1599,7 +1636,7 @@ fn the_switch_at_the_top_switches_all_machines_of_a_cluster() {
 #[test]
 fn docker_says_that_it_takes_kubernetes_with_it() {
     let fake = Fake::new();
-    fake.machines(&[&RUNNING.replace("\"docker\":false,\"kubernetes\":false", WITH_KUBERNETES)]);
+    fake.machines(&[&RUNNING.replace(WITH_NEITHER, WITH_KUBERNETES)]);
     let mut window = fake.open();
     go(&mut window, Page::Machine("dev".into(), Tab::Settings));
     window.get_all_by_label("停用…").next().unwrap().click();
@@ -1739,7 +1776,10 @@ fn what_docker_writes_is_understood() {
 }
 
 /// So many that drawing all of them would be felt.
-const WITH_KUBERNETES: &str = "\"docker\":true,\"names\":true,\"kubernetes\":true";
+const WITH_NEITHER: &str =
+    "\"docker\":false,\"dockerInstalled\":false,\"kubernetes\":false,\"kubernetesInstalled\":false";
+const WITH_KUBERNETES: &str =
+    "\"docker\":true,\"dockerInstalled\":true,\"names\":true,\"kubernetes\":true,\"kubernetesInstalled\":true";
 
 /// A machine of the cluster "kube".
 fn node(number: u32, made: bool, on: bool) -> String {
@@ -1780,7 +1820,7 @@ fn kubernetes_is_switched_on_with_one_click() {
     until(&mut window, |app| app.jobs["dev"].percent == Some(37));
     window.get_by_label("正在下載 Kubernetes…");
     window.get_by_label("可以關掉這個視窗，它會自己做完。");
-    fake.machines(&[&RUNNING.replace("\"docker\":false,\"kubernetes\":false", WITH_KUBERNETES)]);
+    fake.machines(&[&RUNNING.replace(WITH_NEITHER, WITH_KUBERNETES)]);
     fake.put("go", "");
     idle(&mut window);
     until(&mut window, kube_is_seen);
@@ -2131,7 +2171,7 @@ fn a_yaml_file_goes_to_the_server() {
     let yaml = fake.folder.join("shop.yaml");
     fs::write(&yaml, "kind: Service\n").unwrap();
     fake.put("do", "cat >applied");
-    fake.machines(&[&RUNNING.replace("\"docker\":false,\"kubernetes\":false", WITH_KUBERNETES)]);
+    fake.machines(&[&RUNNING.replace(WITH_NEITHER, WITH_KUBERNETES)]);
     let mut window = fake.open_soon(Some(yaml));
     until(&mut window, |app| app.machines.is_some());
     click(&mut window, "Kubernetes");
@@ -2154,7 +2194,7 @@ fn a_warning_is_not_taken_for_what_went_wrong() {
         "Error from server (NotFound): namespaces \"shop\" not found",
     ];
     fake.put("do", &format!("printf '%s\\n' '{}' >&2; exit 1", said.join("' '").replace("couldn't", "could not")));
-    fake.machines(&[&RUNNING.replace("\"docker\":false,\"kubernetes\":false", WITH_KUBERNETES)]);
+    fake.machines(&[&RUNNING.replace(WITH_NEITHER, WITH_KUBERNETES)]);
     let mut window = fake.open_soon(Some(yaml));
     until(&mut window, |app| app.machines.is_some());
     click(&mut window, "Kubernetes");
@@ -2168,7 +2208,7 @@ fn a_warning_is_not_taken_for_what_went_wrong() {
 fn a_kubernetes_that_does_not_answer_yet_is_waited_for() {
     let fake = Fake::new();
     fake.kube(NO_KUBE);
-    fake.machines(&[&RUNNING.replace("\"docker\":false,\"kubernetes\":false", WITH_KUBERNETES)]);
+    fake.machines(&[&RUNNING.replace(WITH_NEITHER, WITH_KUBERNETES)]);
     let mut window = fake.open();
     click(&mut window, "Kubernetes");
     until(&mut window, kube_is_seen);
@@ -2377,6 +2417,8 @@ fn every_page_can_be_drawn() {
     let size = vec2(1080.0, 720.0);
     let page = |name: &str, tab| Page::Machine(name.into(), tab);
     let fake = Fake::new();
+    let kept = Fake::new();
+    kept.machines(&[&RUNNING.replace("Installed\":false", "Installed\":true")]);
     fake.machines(&[RUNNING, STOPPED]);
     fake.put(
         "init.log",
@@ -2544,6 +2586,10 @@ fn every_page_can_be_drawn() {
             app.failures.insert("kube-3".into(), Failure { text, again: vec![Work::Start], ..Failure::default() });
         });
         picture(&fake, &format!("kube-off-{suffix}"), theme, size, |app| app.page = Page::Kube(Part::Workloads));
+        let pages = [("docker", Page::Docker(Shelf::Containers)), ("kube", Page::Kube(Part::Workloads))];
+        for (name, page) in pages.into_iter().chain([("settings", Page::Machine("dev".into(), Tab::Settings))]) {
+            picture(&kept, &format!("{name}-kept-{suffix}"), theme, size, |app| app.page = page);
+        }
         picture(
             &kube,
             &format!("containers-kube-{suffix}"),

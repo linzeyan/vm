@@ -235,7 +235,7 @@ impl App {
     }
 
     fn no_kube(&mut self, ui: &mut Ui) {
-        let all: Vec<_> = self.machines.iter().flatten().map(|its| (its.name.clone(), its.docker)).collect();
+        let all: Vec<_> = self.machines.iter().flatten().cloned().collect();
         if all.is_empty() {
             ui.heading("Kubernetes");
             let about = "叢集會自己新增需要的虛擬機。只要一台的話，先新增虛擬機，再回來啟用。";
@@ -249,27 +249,25 @@ impl App {
             });
             return;
         }
-        let mut chosen = all.iter().position(|(name, _)| self.docker_of.as_ref() == Some(name)).unwrap_or(0);
-        let place = Place::alone(&all[chosen].0);
+        let mut chosen = all.iter().position(|its| self.docker_of.as_ref() == Some(&its.name)).unwrap_or(0);
+        let place = Place::alone(&all[chosen].name);
         top(ui, "", "Kubernetes", |_| {}, |ui| self.switch_kube(ui, &place));
         if all.len() > 1 {
-            let names: Vec<_> = all.iter().enumerate().map(|(number, (name, _))| (number, name.as_str())).collect();
+            let names: Vec<_> = all.iter().enumerate().map(|(number, its)| (number, its.name.as_str())).collect();
             if choice(ui, &names, &mut chosen) {
-                self.docker_of = Some(all[chosen].0.clone());
+                self.docker_of = Some(all[chosen].name.clone());
             }
         }
-        let (name, docker) = &all[chosen];
-        let [own, before] = DOWNLOADS;
-        let about = match docker {
-            true => format!("第一次會下載約 {own} MB。用 Docker 建立的映像檔，Kubernetes 可以直接用。"),
-            false => format!(
-                "第一次會下載約 {} MB，Docker 會一起啟用。用 Docker 建立的映像檔，Kubernetes 可以直接用。",
-                own + before
-            ),
+        let machine = &all[chosen];
+        let name = &machine.name;
+        let (title, more) = match machine.kubernetes_installed {
+            true => (format!("{name} 的 Kubernetes 已停用"), "建立過的東西和資料都還在。"),
+            false => (format!("在 {name} 啟用 Kubernetes"), "用 Docker 建立的映像檔，Kubernetes 可以直接用。"),
         };
+        let about = needs(machine) + more;
         self.news(ui, name);
         let busy = self.jobs.contains_key(name);
-        invite_with(ui, &format!("在 {name} 啟用 Kubernetes"), &about, |ui| {
+        invite_with(ui, &title, &about, |ui| {
             ui.add_enabled_ui(!busy, |ui| {
                 if button(ui, Kind::Main, "啟用 Kubernetes").clicked() {
                     self.kube_of = Some(Place::alone(name));
@@ -780,13 +778,10 @@ impl App {
             });
             return;
         }
-        let (state, about) = match (machine.kubernetes, machine.docker) {
+        let (state, about) = match (machine.kubernetes, machine.kubernetes_installed) {
             (true, _) => ("已經啟用", "在左邊的「Kubernetes」管理，在終端機裡用 kubectl。".to_string()),
-            (false, true) => ("沒有啟用", format!("第一次會下載約 {} MB，裝在這台裡面。", DOWNLOADS[0])),
-            (false, false) => {
-                let all: u32 = DOWNLOADS.iter().sum();
-                ("沒有啟用", format!("第一次會下載約 {all} MB，Docker 會一起啟用。"))
-            }
+            (false, true) => ("已經停用", needs(machine)),
+            (false, false) => ("沒有啟用", needs(machine)),
         };
         row(ui, state, &about, |ui| {
             ui.add_enabled_ui(!busy, |ui| {
@@ -1005,10 +1000,21 @@ fn cluster_problem(name: &str) -> Option<&'static str> {
     name_problem(name)
 }
 
+/// What switching it on takes in this machine.
+fn needs(machine: &Machine) -> String {
+    let [own, before] = DOWNLOADS;
+    let size = if machine.kubernetes_installed { 0 } else { own } + if machine.docker_installed { 0 } else { before };
+    let download = match size {
+        0 => "它還裝在這台裡面，不用再下載。".into(),
+        size => format!("第一次會下載約 {size} MB，裝在這台裡面。"),
+    };
+    download + if machine.docker { "" } else { "Docker 會一起啟用。" }
+}
+
 fn ask_to_stop(machine: &str) -> Question {
     Question::Sure {
         heading: format!("要停用 {machine} 的 Kubernetes 嗎？"),
-        text: "執行中的 Pod 會停止。建立過的東西和資料都會留著，重新啟用就會回來。".into(),
+        text: "執行中的 Pod 會停止。下載的檔案、建立過的東西和資料都會留著，重新啟用時不用再下載。".into(),
         yes: "停用",
         job: machine.into(),
         work: vec![Work::Kubernetes(false)],

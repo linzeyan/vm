@@ -574,8 +574,17 @@ impl App {
                         self.docker_of = Some(all[chosen].clone());
                     }
                 }
-                let about = "第一次會下載約 110 MB，裝在這台裡面。之後在這裡管理容器，在它的終端機裡用 docker 指令。";
-                if invite(ui, &format!("在 {name} 啟用 Docker"), about, "啟用 Docker") {
+                let (title, about) = match machine.docker_installed {
+                    true => (
+                        format!("{name} 的 Docker 已停用"),
+                        "它還裝在這台裡面，不用再下載。原本的容器、映像檔和資料都還在。",
+                    ),
+                    false => (
+                        format!("在 {name} 啟用 Docker"),
+                        "第一次會下載約 110 MB，裝在這台裡面。之後在這裡管理容器，在它的終端機裡用 docker 指令。",
+                    ),
+                };
+                if invite(ui, &title, about, "啟用 Docker") {
                     self.start(name, Work::Docker(true));
                 }
                 return;
@@ -1917,9 +1926,10 @@ impl App {
     /// In the settings of a machine.
     pub fn docker_switch(&mut self, ui: &mut Ui, machine: &Machine, busy: bool) {
         let name = &machine.name;
-        let (state, about) = match machine.docker {
-            true => ("已經啟用", "在左邊的「Docker」看容器，在終端機裡用 docker 指令。"),
-            false => ("沒有啟用", "第一次會下載約 110 MB，裝在這台裡面。"),
+        let (state, about) = match (machine.docker, machine.docker_installed) {
+            (true, _) => ("已經啟用", "在左邊的「Docker」看容器，在終端機裡用 docker 指令。"),
+            (false, true) => ("已經停用", "它還裝在這台裡面，不用再下載。"),
+            (false, false) => ("沒有啟用", "第一次會下載約 110 MB，裝在這台裡面。"),
         };
         row(ui, state, about, |ui| {
             ui.add_enabled_ui(!busy, |ui| {
@@ -1939,9 +1949,9 @@ impl App {
 
 fn ask_to_stop(machine: &Machine) -> Question {
     let text = if machine.kubernetes && machine.cluster.is_empty() {
-        "執行中的容器會停止，Kubernetes 會一起停用，之後要另外啟用。容器、映像檔和資料都會留著。"
+        "執行中的容器會停止，Kubernetes 會一起停用，之後要另外啟用。下載的檔案、容器和資料都會留著。"
     } else {
-        "執行中的容器會停止。容器、映像檔和資料都會留著，重新啟用就能用。"
+        "執行中的容器會停止。下載的檔案、容器和資料都會留著，重新啟用時不用再下載。"
     };
     Question::Sure {
         heading: format!("要停用 {} 的 Docker 嗎？", machine.name),

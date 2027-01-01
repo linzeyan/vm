@@ -141,6 +141,30 @@ func TestSettingsSurviveARestart(t *testing.T) {
 	}
 }
 
+// Switching off only stops them, and programs can tell that from a machine that never had them.
+func TestWhatIsSwitchedOffIsStillInstalled(t *testing.T) {
+	useTempHome(t)
+	for _, c := range []struct {
+		m                  Machine
+		docker, kubernetes bool
+	}{
+		{Machine{}, false, false},
+		{Machine{Docker: true}, true, false}, // set up by an older vm
+		{Machine{DockerInstalled: true}, true, false},
+		{Machine{Docker: true, Kubernetes: true}, true, true},
+		{Machine{DockerInstalled: true, KubernetesInstalled: true}, true, true},
+		{Machine{Cluster: "kube", Joined: true}, false, true},
+	} {
+		s := c.m.outside()
+		if s.DockerInstalled != c.docker || s.KubernetesInstalled != c.kubernetes {
+			t.Errorf("%+v: got %v and %v", c.m, s.DockerInstalled, s.KubernetesInstalled)
+		}
+		if s.Docker != c.m.Docker || s.Kubernetes != c.m.Kubernetes {
+			t.Errorf("%+v: it is on or off in another way: %v and %v", c.m, s.Docker, s.Kubernetes)
+		}
+	}
+}
+
 // A folder without settings is what an interrupted "vm new" leaves: it must not show up, and creating it again must work.
 func TestHalfMadeMachineIsNotListed(t *testing.T) {
 	useTempHome(t)

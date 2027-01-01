@@ -373,11 +373,14 @@ type status struct {
 	User   string `json:"user"`
 	Script string `json:"script"`
 	Folder string `json:"folder"`
-	Docker bool   `json:"docker"`
 
-	Kubernetes bool   `json:"kubernetes"` // whether its server runs here
-	Cluster    string `json:"cluster"`
-	Made       bool   `json:"madeForCluster"` // it goes together with the cluster
+	Docker          bool `json:"docker"`
+	DockerInstalled bool `json:"dockerInstalled"` // also when it is switched off
+
+	Kubernetes          bool   `json:"kubernetes"` // whether its server runs here
+	KubernetesInstalled bool   `json:"kubernetesInstalled"`
+	Cluster             string `json:"cluster"`
+	Made                bool   `json:"madeForCluster"` // it goes together with the cluster
 
 	Load   int `json:"load,omitzero"` // of all its CPUs together, in percent, only from watch
 	HeldMB int `json:"heldMB,omitzero"`
@@ -398,8 +401,10 @@ func (m *Machine) newFlags(script *string) func(*flag.FlagSet) {
 func (m *Machine) outside() status {
 	return status{
 		Name: m.Name, System: m.System, State: "stopped", CPUs: m.CPUs, MemoryMB: m.MemoryMB, UsedGB: m.diskUsedGB(), DiskGB: m.DiskGB,
-		Init: m.initState(), User: m.User, Script: m.InitScript, Folder: m.path(""), Docker: m.Docker,
-		Kubernetes: m.Kubernetes, Cluster: m.Cluster, Made: m.Made,
+		Init: m.initState(), User: m.User, Script: m.InitScript, Folder: m.path(""),
+		Docker: m.Docker, DockerInstalled: m.Docker || m.DockerInstalled,
+		Kubernetes: m.Kubernetes, KubernetesInstalled: m.Kubernetes || m.KubernetesInstalled || m.Joined,
+		Cluster: m.Cluster, Made: m.Made,
 	}
 }
 

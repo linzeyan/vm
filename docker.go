@@ -68,7 +68,7 @@ func (m *Machine) switchDocker(to string) error {
 	}
 	defer log.Close()
 	if to == "on" {
-		tell("docker", "setting up Docker in %s", m.Name)
+		tellSetup("docker", "Docker", m.Name, m.Docker || m.DockerInstalled)
 	}
 	output := &setupOutput{to: log, code: "docker"}
 	if !asJSON {
@@ -83,13 +83,21 @@ func (m *Machine) switchDocker(to string) error {
 		return problemf("docker", "switching Docker %s failed: %w\nOutput: %s", to, err, log.Name())
 	}
 
-	if err := m.change(func() { m.Docker = to == "on" }); err != nil {
+	if err := m.change(func() { m.Docker, m.DockerInstalled = to == "on", true }); err != nil {
 		return err
 	}
 	if m.Docker {
 		tell("done", "docker works in shells that you open from now on: vm shell %s docker run hello-world", m.Name)
 	}
 	return nil
+}
+
+func tellSetup(event, name, machine string, installed bool) {
+	if installed {
+		notice{Event: event, Code: "start", Text: fmt.Sprintf("starting %s in %s", name, machine)}.tell()
+	} else {
+		tell(event, "setting up %s in %s", name, machine)
+	}
 }
 
 // setupOutput passes on the lines that are for people, and tells programs how far apt or our script is.

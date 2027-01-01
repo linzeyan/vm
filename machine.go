@@ -39,14 +39,16 @@ type Machine struct {
 	InitScript string `json:"initScript,omitempty"`
 	InitDone   bool   `json:"initDone,omitzero"`
 
-	Docker bool `json:"docker,omitzero"` // whether the user switched it on
+	Docker          bool `json:"docker,omitzero"`          // whether the user switched it on
+	DockerInstalled bool `json:"dockerInstalled,omitzero"` // it stays when it is switched off
 
 	// Kubernetes is whether its server runs here, for this machine alone or for the cluster that it belongs to.
-	Kubernetes bool   `json:"kubernetes,omitzero"`
-	Cluster    string `json:"cluster,omitzero"`
-	Node       int    `json:"node,omitzero"`           // its number in the network of all clusters, from 1 to 254
-	Joined     bool   `json:"joined,omitzero"`         // whether k3s is set up in it
-	Made       bool   `json:"madeForCluster,omitzero"` // and goes with it
+	Kubernetes          bool   `json:"kubernetes,omitzero"`
+	KubernetesInstalled bool   `json:"kubernetesInstalled,omitzero"` // for this machine alone
+	Cluster             string `json:"cluster,omitzero"`
+	Node                int    `json:"node,omitzero"`           // its number in the network of all clusters, from 1 to 254
+	Joined              bool   `json:"joined,omitzero"`         // whether k3s is set up in it
+	Made                bool   `json:"madeForCluster,omitzero"` // and goes with it
 }
 
 const settingsFile = "vm.json"

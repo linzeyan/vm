@@ -372,5 +372,7 @@ func (m *Machine) leaveCluster() error {
 	if err := m.unplug(); err != nil {
 		tell("warning", "%s is still in the network of the clusters until it is restarted: %v", m.Name, err)
 	}
-	return m.change(func() { m.Kubernetes, m.Cluster, m.Node, m.Joined = false, "", 0, false })
+	return m.change(func() {
+		m.Kubernetes, m.KubernetesInstalled, m.Cluster, m.Node, m.Joined = false, false, "", 0, false
+	})
 }

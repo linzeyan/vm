@@ -643,10 +643,13 @@ impl App {
         for work in all {
             match work {
                 Work::Docker(on) => {
-                    its.docker = *on;
+                    (its.docker, its.docker_installed) = (*on, true);
                     its.kubernetes &= *on || !its.cluster.is_empty();
                 }
-                Work::Kubernetes(on) => (its.docker, its.kubernetes) = (its.docker || *on, *on),
+                Work::Kubernetes(on) => {
+                    (its.docker, its.kubernetes) = (its.docker || *on, *on);
+                    (its.docker_installed, its.kubernetes_installed) = (true, true);
+                }
                 _ => {}
             }
         }

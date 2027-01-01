@@ -67,12 +67,12 @@ func (m *Machine) switchKubernetes(to string) error {
 	}
 	defer client.Close()
 	if to == "on" {
-		tell("kubernetes", "setting up Kubernetes in %s", m.Name)
+		tellSetup("kubernetes", "Kubernetes", m.Name, m.Kubernetes || m.KubernetesInstalled)
 	}
 	if err := m.runKubeScript(client, roleServer, kubeAlone, to); err != nil {
 		return err
 	}
-	return m.change(func() { m.Kubernetes = to == "on" })
+	return m.change(func() { m.Kubernetes, m.KubernetesInstalled = to == "on", true })
 }
 
 // change saves what f does to the settings.
