@@ -331,10 +331,16 @@ pub fn top(ui: &mut Ui, back: &str, name: &str, about: impl FnOnce(&mut Ui), rig
         right(ui);
         let rest = ui.available_size();
         let left = ui.allocate_ui_with_layout(rest, Layout::left_to_right(Align::Center), |ui| {
-            let back = !back.is_empty() && icon_button(ui, icon::BACK, back).clicked();
+            let inside = !back.is_empty();
+            let back = inside && icon_button(ui, icon::BACK, back).clicked();
             ui.scope(|ui| {
+                let title = Label::new(RichText::new(name).heading());
+                if !inside {
+                    ui.add(title.extend());
+                    return;
+                }
                 ui.set_max_width((ui.available_width() - 110.0).max(40.0));
-                ui.add(Label::new(RichText::new(name).heading()).truncate());
+                ui.add(title.truncate());
             });
             ui.add_space(4.0);
             about(ui);
@@ -345,9 +351,15 @@ pub fn top(ui: &mut Ui, back: &str, name: &str, about: impl FnOnce(&mut Ui), rig
     bar.inner
 }
 
+/// At the top of a page. It leaves room for the name.
+fn search_field(ui: &mut Ui, search: &mut String) {
+    let wide = (ui.available_width() - 150.0).clamp(90.0, 200.0);
+    field(ui, search, "搜尋名稱", wide, "搜尋");
+}
+
 pub fn count(text: String) -> impl FnOnce(&mut Ui) {
     move |ui| {
-        dim(ui, text);
+        ui.add(Label::new(RichText::new(text).color(look(ui).dim).size(look::SMALL)).truncate());
     }
 }
 
@@ -530,7 +542,17 @@ impl App {
             return Some((machine.clone(), docker));
         }
         whole(ui, |ui| {
-            ui.heading(name);
+            top(
+                ui,
+                "",
+                name,
+                |_| {},
+                |ui| {
+                    if let Some(machine) = &machine {
+                        self.switch_docker(ui, machine);
+                    }
+                },
+            );
             let Some(machine) = machine else {
                 if invite(ui, "還沒有虛擬機", "Docker 要裝在虛擬機裡。", "新增虛擬機") {
                     self.page = Page::New;
@@ -594,6 +616,29 @@ impl App {
             }
         });
         None
+    }
+
+    /// At the top of each page about what Docker has.
+    fn switch_docker(&mut self, ui: &mut Ui, machine: &Machine) {
+        let name = &machine.name;
+        let job = self.jobs.get(name);
+        let begun = job.into_iter().flat_map(|job| &job.all).find_map(|work| match work {
+            Work::Docker(on) => Some(*on),
+            _ => None,
+        });
+        let on = begun.unwrap_or(machine.docker);
+        ui.add_enabled_ui(job.is_none(), |ui| {
+            let what = if on { "停用" } else { "啟用" };
+            let switch = look::main_switch(ui, on, "Docker", &format!("{name} 的 Docker"));
+            if !switch.on_hover_text(format!("{what} {name} 的 Docker")).clicked() {
+                return;
+            }
+            if on {
+                self.question = Some(ask_to_stop(machine));
+            } else {
+                self.start(name, Work::Docker(true));
+            }
+        });
     }
 
     /// What is being done with a machine and what is in it.
@@ -708,7 +753,7 @@ impl App {
             self.top_of_chosen_containers(ui, &machine.name, all);
         } else {
             let own: Vec<_> = all.iter().filter(|its| its.pod.is_empty()).collect();
-            self.top_of_containers(ui, &machine.name, &own);
+            self.top_of_containers(ui, machine, &own);
         }
         self.all_news(ui, &machine.name);
         if all.is_empty() {
@@ -771,11 +816,12 @@ impl App {
         });
     }
 
-    fn top_of_containers(&mut self, ui: &mut Ui, machine: &str, all: &[&Container]) {
+    fn top_of_containers(&mut self, ui: &mut Ui, machine: &Machine, all: &[&Container]) {
         let running = all.iter().filter(|its| its.runs()).count();
         let about =
             if all.is_empty() { String::new() } else { format!("{running} 個執行中，共 {} 個", all.len()) };
         top(ui, "", "容器", count(about), |ui| {
+            self.switch_docker(ui, machine);
             if button_with(ui, Kind::Main, icon::ADD, "新增容器").clicked() {
                 self.to_run = ToRun::default();
                 self.page = Page::Run;
@@ -787,7 +833,7 @@ impl App {
                     let text = format!("會刪除 {}。沒有放在 Volume 或資料夾裡的檔案會一起刪掉。", some(&names));
                     let ids: Vec<_> = stopped.iter().map(|its| its.id.as_str()).collect();
                     let heading = "要刪除已經停止的容器嗎？".into();
-                    self.delete_all(machine, heading, text, &["container", "rm"], &ids, None);
+                    self.delete_all(&machine.name, heading, text, &["container", "rm"], &ids, None);
                 }
             });
             self.choose_button(ui, !all.is_empty());
@@ -1432,6 +1478,7 @@ impl App {
         let all = read_builds(&feed.seen.lock().expect("no thread panics"));
         let about = if ended && failed.is_none() { format!("共 {} 個", all.len()) } else { String::new() };
         top(ui, "", Shelf::Builds.name(), count(about), |ui| {
+            self.switch_docker(ui, machine);
             if icon_button(ui, icon::RESTART, "重新整理").clicked() {
                 self.builds = None;
             }
@@ -1446,7 +1493,7 @@ impl App {
                     });
                 }
             });
-            field(ui, &mut self.search, "搜尋名稱", 200.0, "搜尋");
+            search_field(ui, &mut self.search);
         });
         self.all_news(ui, &machine.name);
         let found = self.found(&all, |build| build.name.clone());
@@ -1708,6 +1755,7 @@ impl App {
 
     fn top_of_images(&mut self, ui: &mut Ui, machine: &Machine, docker: &Docker, unused: &[&Image]) {
         top(ui, "", "映像檔", count(format!("共 {} 個", docker.images.len())), |ui| {
+            self.switch_docker(ui, machine);
             ui.add_enabled_ui(!unused.is_empty(), |ui| {
                 if button(ui, Kind::Plain, "清理…").clicked() {
                     let text = format!("會刪除沒有容器在用的 {} 個映像檔，和建立映像檔時留下的快取。自己建立的要重新建立，其他的可以再下載。", unused.len());
@@ -1718,7 +1766,7 @@ impl App {
                 }
             });
             self.choose_button(ui, !docker.images.is_empty());
-            field(ui, &mut self.search, "搜尋名稱", 200.0, "搜尋");
+            search_field(ui, &mut self.search);
         });
     }
 
@@ -1744,6 +1792,7 @@ impl App {
             });
         } else {
             top(ui, "", "Volume", count(format!("共 {} 個", docker.volumes.len())), |ui| {
+                self.switch_docker(ui, machine);
                 ui.add_enabled_ui(!unused.is_empty(), |ui| {
                     if button(ui, Kind::Plain, "清理…").clicked() {
                         let text = format!("會刪除沒有容器在用的 {} 個 Volume 和裡面的檔案，救不回來。", unused.len());
@@ -1753,7 +1802,7 @@ impl App {
                     }
                 });
                 self.choose_button(ui, !unused.is_empty());
-                field(ui, &mut self.search, "搜尋名稱", 200.0, "搜尋");
+                search_field(ui, &mut self.search);
             });
         }
         self.all_news(ui, &machine.name);
@@ -1821,6 +1870,7 @@ impl App {
             });
         } else {
             top(ui, "", "網路", count(format!("共 {} 個", docker.networks.len())), |ui| {
+                self.switch_docker(ui, machine);
                 ui.add_enabled_ui(!unused.is_empty(), |ui| {
                     if button(ui, Kind::Plain, "清理…").clicked() {
                         let text = format!("會刪除沒有容器在用的 {} 個網路。Docker 內建的會留著。", unused.len());
@@ -1830,7 +1880,7 @@ impl App {
                     }
                 });
                 self.choose_button(ui, !unused.is_empty());
-                field(ui, &mut self.search, "搜尋名稱", 200.0, "搜尋");
+                search_field(ui, &mut self.search);
             });
         }
         self.all_news(ui, &machine.name);
@@ -1880,21 +1930,25 @@ impl App {
                         self.start(name, Work::Docker(true));
                     }
                 } else if button(ui, Kind::Plain, "停用…").clicked() {
-                    let text = if machine.kubernetes && machine.cluster.is_empty() {
-                        "執行中的容器會停止，Kubernetes 會一起停用，之後要另外啟用。容器、映像檔和資料都會留著。"
-                    } else {
-                        "執行中的容器會停止。容器、映像檔和資料都會留著，重新啟用就能用。"
-                    };
-                    self.question = Some(Question::Sure {
-                        heading: format!("要停用 {name} 的 Docker 嗎？"),
-                        text: text.into(),
-                        yes: "停用",
-                        job: name.clone(),
-                        work: vec![Work::Docker(false)],
-                    });
+                    self.question = Some(ask_to_stop(machine));
                 }
             });
         });
+    }
+}
+
+fn ask_to_stop(machine: &Machine) -> Question {
+    let text = if machine.kubernetes && machine.cluster.is_empty() {
+        "執行中的容器會停止，Kubernetes 會一起停用，之後要另外啟用。容器、映像檔和資料都會留著。"
+    } else {
+        "執行中的容器會停止。容器、映像檔和資料都會留著，重新啟用就能用。"
+    };
+    Question::Sure {
+        heading: format!("要停用 {} 的 Docker 嗎？", machine.name),
+        text: text.into(),
+        yes: "停用",
+        job: machine.name.clone(),
+        work: vec![Work::Docker(false)],
     }
 }
 

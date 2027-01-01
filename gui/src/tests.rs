@@ -1520,6 +1520,82 @@ fn docker_is_switched_off_after_a_question() {
     assert_eq!(fake.asked(), ["docker dev off"]);
 }
 
+/// Whether a switch is on, and whether it can be used.
+fn switch_is(window: &Harness<App>, name: &str) -> (bool, bool) {
+    let all = window.get_all_by_label(name);
+    let switch = all.map(|node| node.accesskit_node()).find(|node| node.role() == Role::CheckBox).expect(name);
+    (switch.toggled() == Some(egui::accesskit::Toggled::True), !switch.is_disabled())
+}
+
+#[test]
+fn the_switch_at_the_top_of_each_docker_page_switches_docker() {
+    const SWITCH: &str = "dev 的 Docker";
+    let fake = Fake::new();
+    let mut window = with_containers(&fake);
+    for shelf in Shelf::ALL {
+        go(&mut window, Page::Docker(shelf));
+        assert_eq!(switch_is(&window, SWITCH), (true, true), "{}", shelf.name());
+    }
+    fake.put("do", "until [ -e go ]; do sleep 0.02; done");
+    click(&mut window, SWITCH);
+    window.get_by_label("要停用 dev 的 Docker 嗎？");
+    click(&mut window, "取消");
+    assert_eq!((switch_is(&window, SWITCH), fake.asked().len()), ((true, true), 0));
+    click(&mut window, SWITCH);
+    click(&mut window, "停用");
+    assert_eq!(switch_is(&window, SWITCH), (false, false), "it shows what it is about to be");
+    fake.put("go", "");
+    idle(&mut window);
+    assert_eq!(switch_is(&window, SWITCH), (false, true), "it does not go back until vm.exe tells of it");
+    window.get_by_label("在 dev 啟用 Docker");
+
+    fs::remove_file(fake.folder.join("go")).unwrap();
+    click(&mut window, SWITCH);
+    assert_eq!(switch_is(&window, SWITCH), (true, false));
+    fake.put("go", "");
+    idle(&mut window);
+    assert_eq!(switch_is(&window, SWITCH), (true, true));
+    assert_eq!(fake.asked(), ["docker dev off", "docker dev on"]);
+}
+
+#[test]
+fn the_switch_at_the_top_switches_kubernetes_in_one_machine() {
+    const SWITCH: &str = "dev 的 Kubernetes";
+    let fake = Fake::new();
+    fake.machines(&[RUNNING]);
+    let mut window = fake.open();
+    click(&mut window, "Kubernetes");
+    assert_eq!(switch_is(&window, SWITCH), (false, true));
+    click(&mut window, SWITCH);
+    idle(&mut window);
+    assert_eq!(switch_is(&window, SWITCH), (true, true));
+    click(&mut window, SWITCH);
+    window.get_by_label("要停用 dev 的 Kubernetes 嗎？");
+    click(&mut window, "停用");
+    idle(&mut window);
+    assert_eq!(switch_is(&window, SWITCH), (false, true));
+    window.get_by_label("在 dev 啟用 Kubernetes");
+    assert_eq!(fake.asked(), ["kubernetes dev on", "kubernetes dev off"]);
+}
+
+#[test]
+fn the_switch_at_the_top_switches_all_machines_of_a_cluster() {
+    const SWITCH: &str = "叢集 kube";
+    let fake = Fake::new();
+    let mut window = with_cluster(&fake);
+    assert_eq!(switch_is(&window, SWITCH), (true, true));
+    click(&mut window, SWITCH);
+    window.get_by_label("會把 kube-1、kube-2、kube-3 關機。裡面的東西都會留著，重新啟用時會一起開機。");
+    click(&mut window, "停用");
+    idle(&mut window);
+    fake.machines(&[&node(1, true, false), &node(2, true, false)]);
+    until(&mut window, |app| app.machines.iter().flatten().all(|its| its.power == Power::Off));
+    assert_eq!(switch_is(&window, SWITCH), (false, true));
+    click(&mut window, SWITCH);
+    idle(&mut window);
+    assert_eq!(fake.asked(), ["cluster kube stop", "cluster kube start"]);
+}
+
 #[test]
 fn docker_says_that_it_takes_kubernetes_with_it() {
     let fake = Fake::new();

@@ -123,7 +123,7 @@ fn icons() -> FontFamily {
     FontFamily::Name("icons".into())
 }
 
-const SMALL: f32 = 12.5;
+pub const SMALL: f32 = 12.5;
 const BODY: f32 = 14.0;
 pub const MONO: f32 = 13.0;
 
@@ -473,16 +473,37 @@ pub fn choice<T: PartialEq + Copy>(ui: &mut Ui, all: &[(T, &str)], chosen: &mut 
     *chosen != before
 }
 
+const SWITCH: egui::Vec2 = vec2(42.0, 22.0);
+
 pub fn switch(ui: &mut Ui, on: bool, name: &str) -> Response {
-    let look = look(ui);
-    let (rect, response) = ui.allocate_exact_size(vec2(42.0, 22.0), Sense::click());
-    let (label, enabled) = (name.to_string(), ui.is_enabled());
-    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, on, &label));
-    let (fill, x) = if on { (look.main, rect.right() - 11.0) } else { (look.track, rect.left() + 11.0) };
-    ui.painter().rect_filled(rect, 11.0, fill);
-    ui.painter().circle_filled(pos2(x, rect.center().y), 7.5, if on { Color32::WHITE } else { look.dim });
+    let (rect, response) = ui.allocate_exact_size(SWITCH, Sense::click());
+    draw_switch(ui, rect, &response, on, name);
     focus(ui, &response, 11.0);
     response
+}
+
+/// For all of a page, at its top. `text` is before it and takes clicks too.
+pub fn main_switch(ui: &mut Ui, on: bool, text: &str, name: &str) -> Response {
+    let look = look(ui);
+    let shape = ui.painter().layout_no_wrap(text.into(), FontId::proportional(BODY), look.text);
+    let before = if text.is_empty() { GAP } else { shape.size().x + 2.0 * GAP };
+    let (rect, response) = ui.allocate_exact_size(vec2(before + SWITCH.x, HEIGHT), Sense::click());
+    ui.painter().galley(pos2(rect.left() + GAP, rect.center().y - shape.size().y / 2.0), shape, look.text);
+    let at = pos2(rect.right() - SWITCH.x / 2.0, rect.center().y);
+    draw_switch(ui, egui::Rect::from_center_size(at, SWITCH), &response, on, name);
+    focus(ui, &response, ROUND);
+    response
+}
+
+fn draw_switch(ui: &Ui, rect: egui::Rect, response: &Response, on: bool, name: &str) {
+    let (look, enabled) = (look(ui), ui.is_enabled());
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, on, name));
+    let (fill, x) = if on { (look.main, rect.right() - 11.0) } else { (look.track, rect.left() + 11.0) };
+    ui.painter().rect_filled(rect, 11.0, fill);
+    if response.hovered() {
+        ui.painter().rect_stroke(rect, 11.0, Stroke::new(1.0_f32, look.dim), StrokeKind::Outside);
+    }
+    ui.painter().circle_filled(pos2(x, rect.center().y), 7.5, if on { Color32::WHITE } else { look.dim });
 }
 
 /// A big thing to choose, such as a system. It is as wide as it is told.

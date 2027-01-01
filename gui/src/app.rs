@@ -62,7 +62,7 @@ pub enum Shelf {
 }
 
 impl Shelf {
-    const ALL: [Self; 5] = [Self::Containers, Self::Images, Self::Volumes, Self::Networks, Self::Builds];
+    pub const ALL: [Self; 5] = [Self::Containers, Self::Images, Self::Volumes, Self::Networks, Self::Builds];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -611,6 +611,9 @@ impl App {
         if machine == ITSELF || job.all.iter().any(|work| matches!(work, Work::Qemu(_))) {
             self.host.learn_about();
         }
+        if done.is_ok() {
+            self.switched(&machine, &job.all);
+        }
         let failure = match done {
             Ok(()) => job.warning.map(|text| Failure { text, ..Failure::default() }),
             Err(notice) => {
@@ -632,6 +635,21 @@ impl App {
             self.failures.insert(machine, failure);
         }
         self.stay_on_a_page();
+    }
+
+    /// vm.exe tells what a machine has up to a second later. Until then the page would offer the same again.
+    fn switched(&mut self, machine: &str, all: &[Work]) {
+        let Some(its) = self.machines.iter_mut().flatten().find(|its| its.name == machine) else { return };
+        for work in all {
+            match work {
+                Work::Docker(on) => {
+                    its.docker = *on;
+                    its.kubernetes &= *on || !its.cluster.is_empty();
+                }
+                Work::Kubernetes(on) => (its.docker, its.kubernetes) = (its.docker || *on, *on),
+                _ => {}
+            }
+        }
     }
 
     pub fn start(&mut self, machine: &str, work: Work) {

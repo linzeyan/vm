@@ -177,7 +177,6 @@ impl App {
         }
         whole(ui, |ui| {
             let Some(place) = place else {
-                ui.heading("Kubernetes");
                 self.no_kube(ui);
                 return;
             };
@@ -238,6 +237,7 @@ impl App {
     fn no_kube(&mut self, ui: &mut Ui) {
         let all: Vec<_> = self.machines.iter().flatten().map(|its| (its.name.clone(), its.docker)).collect();
         if all.is_empty() {
+            ui.heading("Kubernetes");
             let about = "叢集會自己新增需要的虛擬機。只要一台的話，先新增虛擬機，再回來啟用。";
             invite_with(ui, "Kubernetes 在虛擬機裡執行", about, |ui| {
                 if button(ui, Kind::Main, "建立叢集…").clicked() {
@@ -250,6 +250,8 @@ impl App {
             return;
         }
         let mut chosen = all.iter().position(|(name, _)| self.docker_of.as_ref() == Some(name)).unwrap_or(0);
+        let place = Place::alone(&all[chosen].0);
+        top(ui, "", "Kubernetes", |_| {}, |ui| self.switch_kube(ui, &place));
         if all.len() > 1 {
             let names: Vec<_> = all.iter().enumerate().map(|(number, (name, _))| (number, name.as_str())).collect();
             if choice(ui, &names, &mut chosen) {
@@ -293,6 +295,7 @@ impl App {
     /// `server` is there when Kubernetes answers.
     fn top_of_kube(&mut self, ui: &mut Ui, place: &Place, about: String, server: Option<&Machine>) {
         top(ui, "", "Kubernetes", count(about), |ui| {
+            self.switch_kube(ui, place);
             self.menu_of_place(ui, place);
             let of = chooser(ui, &place.name);
             egui::Popup::menu(&of).show(|ui| {
@@ -321,6 +324,51 @@ impl App {
         });
     }
 
+    /// A cluster is on when its machines are.
+    fn switch_kube(&mut self, ui: &mut Ui, place: &Place) {
+        let server = self.server(place);
+        if place.cluster && server.is_none() {
+            return;
+        }
+        let is_on = server.is_some_and(|its| !place.cluster || its.power != Power::Off);
+        let job = self.jobs.get(&place.job());
+        let begun = job.into_iter().flat_map(|job| &job.all).find_map(|work| match work {
+            Work::Kubernetes(on) => Some(*on),
+            Work::OfCluster(_, what) => Some(*what == "start"),
+            _ => None,
+        });
+        let on = begun.unwrap_or(is_on);
+        let name =
+            if place.cluster { format!("叢集 {}", place.name) } else { format!("{} 的 Kubernetes", place.name) };
+        ui.add_enabled_ui(job.is_none(), |ui| {
+            let what = if on { "停用" } else { "啟用" };
+            let switch = look::main_switch(ui, on, "", &name);
+            if !switch.on_hover_text(format!("{what} {name}")).clicked() {
+                return;
+            }
+            match (place.cluster, on) {
+                (true, true) => self.question = Some(self.ask_to_stop_cluster(place)),
+                (true, false) => self.switch_place(place, true),
+                (false, true) => self.question = Some(ask_to_stop(&place.name)),
+                (false, false) => {
+                    self.kube_of = Some(place.clone());
+                    self.start(&place.name, Work::Kubernetes(true));
+                }
+            }
+        });
+    }
+
+    fn ask_to_stop_cluster(&self, place: &Place) -> Question {
+        let all: Vec<_> = self.members(place).iter().map(|its| its.name.as_str()).collect();
+        Question::Sure {
+            heading: format!("要停用叢集 {} 嗎？", place.name),
+            text: format!("會把 {} 關機。裡面的東西都會留著，重新啟用時會一起開機。", all.join("、")),
+            yes: "停用",
+            job: place.job(),
+            work: vec![Work::OfCluster(place.name.clone(), "stop")],
+        }
+    }
+
     fn menu_of_place(&mut self, ui: &mut Ui, place: &Place) {
         let members = self.members(place);
         let (on, off) =
@@ -345,10 +393,8 @@ impl App {
                     self.grow_cluster(place);
                     ui.close();
                 }
-                let text = if place.cluster { "刪除叢集…" } else { "停用 Kubernetes…" };
-                if button_with(ui, Kind::Quiet, icon::DELETE, text).clicked() {
-                    self.question =
-                        Some(if place.cluster { ask_for_cluster(place, &go, &stay) } else { ask_to_stop(&place.name) });
+                if place.cluster && button_with(ui, Kind::Quiet, icon::DELETE, "刪除叢集…").clicked() {
+                    self.question = Some(ask_for_cluster(place, &go, &stay));
                     ui.close();
                 }
             });
