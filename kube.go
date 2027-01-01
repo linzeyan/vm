@@ -691,7 +691,7 @@ func (m *Machine) podLogs(namespace, name string, containers []string) error {
 // log goes on when the container is started again. Until then Kubernetes still has the log of the one that ended.
 func (k *kubeAPI) log(to io.Writer, namespace, name, container string, lines int) error {
 	path := "/api/v1/namespaces/" + url.PathEscape(namespace) + "/pods/" + url.PathEscape(name)
-	last, ended := "", time.Time{}
+	last, ended, failed := "", time.Time{}, 0
 	for ; ; time.Sleep(time.Second) {
 		r, err := k.get(path, nil)
 		if err != nil {
@@ -728,12 +728,13 @@ func (k *kubeAPI) log(to io.Writer, namespace, name, container string, lines int
 			query.Set("sinceTime", clock.Add(-time.Since(ended)).UTC().Format(time.RFC3339))
 		}
 		r, err = k.get(path+"/log", query)
-		if err != nil && over {
-			return err
-		}
 		if err != nil {
-			continue
+			if failed++; over || failed == 5 {
+				return err
+			}
+			continue // The container may have ended in between.
 		}
+		failed = 0
 		_, err = io.Copy(to, r.Body)
 		r.Body.Close()
 		if err != nil {

@@ -191,6 +191,7 @@ func TestLogOfAPodIsNotRepeated(t *testing.T) {
 		`{"phase":"Succeeded","containerStatuses":[{"name":"web","containerID":"b","state":{"terminated":{"reason":"Completed"}}}]}`,
 	}
 	var asked []string
+	broken := false
 	k := fakeKube(t, func(w http.ResponseWriter, r *http.Request) {
 		switch query := r.URL.Query(); r.URL.Path {
 		case "/api/v1/namespaces/default/pods/web-1":
@@ -202,6 +203,11 @@ func TestLogOfAPodIsNotRepeated(t *testing.T) {
 			fmt.Fprintf(w, `{"spec":{"containers":[{"name":"web"}]},"status":%s}`, pods[0])
 			pods = pods[1:]
 		case "/api/v1/namespaces/default/pods/web-1/log":
+			if broken {
+				w.WriteHeader(http.StatusInternalServerError)
+				fmt.Fprint(w, `{"message":"no route to host"}`)
+				return
+			}
 			since := query.Get("sinceTime")
 			if at, err := time.Parse(time.RFC3339, since); err == nil && time.Since(at).Abs() < 10*time.Second {
 				since = "just now"
@@ -222,6 +228,10 @@ func TestLogOfAPodIsNotRepeated(t *testing.T) {
 	pods = []string{`{"phase":"Running"}`}
 	if err := k.log(&out, "default", "web-1", "db", 100); err == nil {
 		t.Error("a container that is not there has a log")
+	}
+	pods, broken = slices.Repeat([]string{`{"phase":"Running","containerStatuses":[{"name":"web","containerID":"a","state":{"running":{}}}]}`}, 5), true
+	if err := k.log(&out, "default", "web-1", "web", 100); err == nil || err.Error() != "no route to host" {
+		t.Errorf("got %v from a node that is off", err)
 	}
 }
 
