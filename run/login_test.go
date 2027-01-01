@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -46,41 +45,44 @@ func TestEveryCallIsAnswered(t *testing.T) {
 	}
 }
 
-// Where SELinux is on, an SSH server behind a socket of systemd is at the other end.
+// Where SELinux is on, a connection inside the machine is between vm.exe and the SSH server.
 func TestJoinPassesOnBothWaysUntilSSHDEnds(t *testing.T) {
-	sockets := map[string]string{"tcp": "127.0.0.1:0", "unix": filepath.Join(t.TempDir(), "sshd")}
-	near, far := map[string]net.Conn{}, map[string]net.Conn{}
-	for network, address := range sockets {
-		l, err := net.Listen(network, address)
+	pairs := [2][2]*net.TCPConn{}
+	for i := range pairs {
+		l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer l.Close()
-		if near[network], err = net.Dial(network, l.Addr().String()); err != nil {
+		stranger, err := net.Dial("tcp4", l.Addr().String())
+		if err != nil {
 			t.Fatal(err)
 		}
-		if far[network], err = l.Accept(); err != nil {
+		defer stranger.Close()
+		if pairs[i][0], pairs[i][1], err = pair(l); err != nil {
 			t.Fatal(err)
 		}
-		far[network].SetDeadline(time.Now().Add(10 * time.Second))
+		pairs[i][1].SetDeadline(time.Now().Add(10 * time.Second))
 	}
+	near, windows, ours, sshd := pairs[0][0], pairs[0][1], pairs[1][0], pairs[1][1]
 	ended := make(chan error)
 	go func() {
-		defer near["tcp"].Close()
-		ended <- join(near["tcp"].(*net.TCPConn), near["unix"].(*net.UnixConn))
+		defer near.Close()
+		defer ours.Close()
+		ended <- join(near, ours)
 	}()
 
-	io.WriteString(far["tcp"], "from Windows")
-	far["tcp"].(*net.TCPConn).CloseWrite()
-	if got, err := io.ReadAll(far["unix"]); string(got) != "from Windows" {
+	io.WriteString(windows, "from Windows")
+	windows.CloseWrite()
+	if got, err := io.ReadAll(sshd); string(got) != "from Windows" {
 		t.Errorf("sshd got %q, %v", got, err)
 	}
-	io.WriteString(far["unix"], "from sshd")
-	far["unix"].Close()
+	io.WriteString(sshd, "from sshd")
+	sshd.Close()
 	if err := <-ended; err != nil {
 		t.Error(err)
 	}
-	if got, err := io.ReadAll(far["tcp"]); string(got) != "from sshd" {
+	if got, err := io.ReadAll(windows); string(got) != "from sshd" {
 		t.Errorf("Windows got %q, %v", got, err)
 	}
 }

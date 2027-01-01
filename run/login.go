@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -64,9 +65,6 @@ func answer(line io.ReadWriter, login func(port string)) error {
 	}
 }
 
-// sshdOfSystemd is there where SELinux lets only systemd start an SSH server that can log somebody in.
-const sshdOfSystemd = "/run/vm-login.sock"
-
 // login connects to vm.exe, which waits at the port, and lets the SSH server of the system talk to it.
 func login(port string) error {
 	address := net.JoinHostPort(interop.Windows, port)
@@ -85,10 +83,26 @@ func login(port string) error {
 	if err := os.MkdirAll("/run/sshd", 0o755); err != nil {
 		return err
 	}
-	if sshd, err := net.Dial("unix", sshdOfSystemd); err == nil {
-		return join(c.(*net.TCPConn), sshd.(*net.UnixConn))
+	windows := c.(*net.TCPConn)
+	if _, err := os.Stat("/sys/fs/selinux/enforce"); err != nil {
+		return startSSHD(windows)
 	}
-	socket, err := c.(*net.TCPConn).File()
+	runtime.LockOSThread() // It ends with this goroutine.
+	ours, its, err := pairForSSHD()
+	if err != nil {
+		return err
+	}
+	defer ours.Close()
+	err = startSSHD(its)
+	its.Close()
+	if err != nil {
+		return err
+	}
+	return join(windows, ours)
+}
+
+func startSSHD(c *net.TCPConn) error {
+	socket, err := c.File()
 	if err != nil {
 		return err
 	}
@@ -103,9 +117,48 @@ func login(port string) error {
 	return nil
 }
 
+// pairForSSHD makes the next program of this thread the system's SSH server in the eyes of SELinux, which lets nobody else
+// log somebody in, and returns a connection with it, its end as that server would have accepted it.
+func pairForSSHD() (ours, its *net.TCPConn, err error) {
+	set := func(what, identity string) error {
+		return os.WriteFile("/proc/thread-self/attr/"+what, []byte(identity), 0)
+	}
+	const sshd = "system_u:system_r:sshd_t:s0-s0:c0.c1023"
+	if err := errors.Join(set("exec", sshd), set("sockcreate", sshd)); err != nil {
+		return nil, nil, err
+	}
+	l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer l.Close()
+	if err := set("sockcreate", "\n"); err != nil {
+		return nil, nil, err
+	}
+	return pair(l)
+}
+
+// pair returns both ends of a new connection through l. Somebody else may be faster, they are turned away.
+func pair(l *net.TCPListener) (from, to *net.TCPConn, err error) {
+	from, err = net.DialTCP("tcp4", nil, l.Addr().(*net.TCPAddr))
+	if err != nil {
+		return nil, nil, err
+	}
+	for {
+		to, err = l.AcceptTCP()
+		if err != nil {
+			from.Close()
+			return nil, nil, err
+		}
+		if to.RemoteAddr().String() == from.LocalAddr().String() {
+			return from, to, nil
+		}
+		to.Close()
+	}
+}
+
 // join passes on what comes from either side until sshd is done.
-func join(windows *net.TCPConn, sshd *net.UnixConn) error {
-	defer sshd.Close()
+func join(windows, sshd *net.TCPConn) error {
 	go func() {
 		io.Copy(sshd, windows)
 		sshd.CloseWrite()

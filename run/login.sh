@@ -16,7 +16,7 @@ AcceptEnv LANG LC_*
 X11Forwarding yes
 Subsystem sftp internal-sftp
 END
-if [ -e /etc/pam.d/sshd ]; then
+if [ -e /etc/pam.d/sshd ] || [ -e /usr/lib/pam.d/sshd ]; then
   printf 'UsePAM yes\nPrintMotd no\n' >>/etc/vm/sshd_config
 fi
 
@@ -29,39 +29,16 @@ if [ -d /run/systemd/system ]; then
   mkdir -p /etc/systemd/network
   printf '[Match]\nProperty=VM_LAN=1\n\n[Link]\nUnmanaged=yes\n' >/etc/systemd/network/00-vm.network
   ! systemctl -q is-active systemd-networkd || systemctl --no-block reload systemd-networkd
-  units=vm-login.service
-  if [ -e /sys/fs/selinux/enforce ]; then
-    restorecon $program.part
-    units="vm-login.socket $units"
-    cat >/etc/systemd/system/vm-login.socket <<END
-[Socket]
-ListenStream=/run/vm-login.sock
-SocketMode=0600
-Accept=yes
-MaxConnections=1000
-
-[Install]
-WantedBy=sockets.target
-END
-    cat >/etc/systemd/system/vm-login@.service <<END
-[Unit]
-Description=A login of vm.exe
-CollectMode=inactive-or-failed
-
-[Service]
-ExecStart=-/usr/sbin/sshd -i -f /etc/vm/sshd_config
-StandardInput=socket
-KillMode=process
-END
-  fi
+  [ ! -e /sys/fs/selinux/enforce ] || restorecon $program.part
   cat >/etc/systemd/system/vm-login.service <<END
 [Unit]
 Description=Logins of vm.exe
-After=systemd-user-sessions.service vm-login.socket
+After=systemd-user-sessions.service
 StartLimitIntervalSec=0
 
 [Service]
 ExecStart=$program
+SELinuxContext=-system_u:system_r:unconfined_t:s0-s0:c0.c1023
 Restart=always
 RestartSec=1
 KillMode=process
@@ -72,7 +49,7 @@ END
   sync
   mv $program.part $program
   systemctl daemon-reload
-  systemctl --no-block enable --now $units
+  systemctl --no-block enable --now vm-login.service
 else
   cat >/etc/init.d/vm-login <<END
 #!/sbin/openrc-run
