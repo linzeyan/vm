@@ -53,6 +53,7 @@ END
     ;;
   opensuse*)
     ZYPP_LOCK_TIMEOUT=600 zypper --non-interactive install --no-recommends docker docker-buildx docker-compose
+    systemctl mask docker.socket
     ;;
   arch)
     [ -d "/lib/modules/$(uname -r)" ] || restart_first
