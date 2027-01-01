@@ -778,7 +778,7 @@ func followPull(from io.Reader, name string) (last string) {
 				waiting++
 			}
 		}
-		if known == 0 || !asJSON {
+		if known == 0 || waiting > 0 && has == all || !asJSON {
 			continue
 		}
 		// How long the others are is told when they begin. Until then they count like one of these.
