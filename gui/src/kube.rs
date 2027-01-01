@@ -57,7 +57,7 @@ const PARTS: [(Part, &str); 4] =
 const VIEWS: [(View, &str); 2] = [(View::Log, "記錄"), (View::Info, "狀況")];
 const MOST_NODES: u32 = 10;
 /// How many MB are downloaded for Kubernetes itself, and for Docker before it.
-const DOWNLOADS: [u32; 2] = [130, 110];
+const DOWNLOADS: [u32; 2] = [120, 110];
 
 pub fn blank() -> Cluster {
     let size = Size { cpus: 1, memory: 3072, disk: 20 };
