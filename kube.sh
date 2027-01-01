@@ -1,5 +1,6 @@
 # Runs inside the machine as root. "on USER" installs k3s if it is not there and starts it, "off" stops it with all that runs
-# in it, "remove" deletes it. The caller sets role to server or agent, and config to its settings.
+# in it, "remove" deletes it. The caller sets role to server or agent, config to its settings, and
+# patience to the seconds that k3s has to start.
 set -e
 PATH=$PATH:/usr/local/bin
 exec 9>/run/vm-kube.lock
@@ -84,7 +85,7 @@ if ! [ -e $installed ]; then
 fi
 if [ -d /run/systemd/system ]; then
   systemctl enable $service
-  timeout 600 sh -c "systemctl restart $service || until systemctl -q is-active $service; do
+  timeout "$patience" sh -c "systemctl restart $service || until systemctl -q is-active $service; do
     [ \$(systemctl show -P NRestarts $service) -lt 3 ] || exit 1
     sleep 1
   done" || {
@@ -99,7 +100,7 @@ fi
 echo "Waiting for Kubernetes"
 tls=/var/lib/rancher/k3s/server/tls
 ask="curl -fs -o /dev/null --max-time 10 --cacert $tls/server-ca.crt --cert $tls/client-admin.crt --key $tls/client-admin.key"
-timeout 600 sh -c "until [ -s $tls/client-admin.key ] && $ask https://127.0.0.1:6443/readyz; do sleep 1; done"
+timeout "$patience" sh -c "until [ -s $tls/client-admin.key ] && $ask https://127.0.0.1:6443/readyz; do sleep 1; done"
 home=$(eval echo "~$2")
 if ! [ -e "$home/.kube/config" ]; then
   install -d -o "$2" -g "$2" "$home/.kube"

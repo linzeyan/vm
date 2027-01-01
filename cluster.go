@@ -245,14 +245,14 @@ func startCluster(name string, members []*Machine) error {
 		if err := copyK3s(clients[at], clients[i]); err != nil {
 			return err
 		}
-		if err := api.forgetNode(m.Name, 10*time.Minute); err != nil {
+		if err := api.forgetNode(m.Name, server.kubePatience()); err != nil {
 			return err
 		}
 		config := fmt.Sprintf(kubeOfAgent, server.lanAddress(), token, m.lanAddress(), cards[i])
 		if err := m.runKubeScript(clients[i], roleAgent, config, "on"); err != nil {
 			return err
 		}
-		if err := api.waitForNode(m.Name, 10*time.Minute); err != nil {
+		if err := api.waitForNode(m.Name, m.kubePatience()); err != nil {
 			last, _ := output(clients[i], "sudo sh -c 'tail -n 50 /var/log/k3s-agent.log || journalctl -u k3s-agent -n 50 --no-pager'")
 			log := m.path("kubernetes.log")
 			return problemf("kubernetes", "%s does not join the cluster: %w\nOutput: %s", m.Name, errors.Join(err, os.WriteFile(log, []byte(last+"\n"), 0o600)), log)

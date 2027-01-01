@@ -86,6 +86,14 @@ func (m *Machine) change(f func()) error {
 	return m.save()
 }
 
+// kubePatience is how long k3s may take to start or to join.
+func (m *Machine) kubePatience() time.Duration {
+	if m.emulated() {
+		return 30 * time.Minute
+	}
+	return 10 * time.Minute
+}
+
 func (m *Machine) runKubeScript(client *ssh.Client, role, config, what string) error {
 	log, err := os.Create(m.path("kubernetes.log"))
 	if err != nil {
@@ -96,7 +104,7 @@ func (m *Machine) runKubeScript(client *ssh.Client, role, config, what string) e
 	if !asJSON {
 		output.to = io.MultiWriter(os.Stdout, log)
 	}
-	script := fmt.Sprintf("role=%s\nconfig=%s\n%s", role, quote(config), kubeScript)
+	script := fmt.Sprintf("role=%s\nconfig=%s\npatience=%.0f\n%s", role, quote(config), m.kubePatience().Seconds(), kubeScript)
 	code, err := m.shell(client, fmt.Sprintf("sudo bash -c %s kube %s %s 2>&1", quote(script), what, m.User), nil, output)
 	if err == nil && code != 0 {
 		err = fmt.Errorf("exit code %d", code)
