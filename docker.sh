@@ -11,6 +11,10 @@ if [ "$1" = off ]; then
   fi
   exit
 fi
+restart_first() {
+  echo "The kernel was updated: restart the machine, then try again"
+  exit 1
+}
 unfinished=/var/lib/vm-docker-unfinished
 if ! [ -x /usr/bin/dockerd ] || [ -e $unfinished ]; then
   touch $unfinished
@@ -38,7 +42,12 @@ END
     $apt -o APT::Status-Fd=1 install -y $official
     ;;
   fedora | rocky | almalinux)
-    [ "$ID" = fedora ] || ID=rhel
+    if [ "$ID" != fedora ]; then
+      ID=rhel
+      official="$official iptables-nft"
+      dnf -y install "kernel-modules-extra-$(uname -r)" || dnf -y install kernel-modules-extra
+      modprobe xt_addrtype || restart_first
+    fi
     curl -fsS --retry 3 -o /etc/yum.repos.d/docker-ce.repo "$from/$ID/docker-ce.repo"
     dnf -y --setopt=install_weak_deps=0 install $official
     ;;
@@ -46,10 +55,7 @@ END
     ZYPP_LOCK_TIMEOUT=600 zypper --non-interactive install --no-recommends docker docker-buildx docker-compose
     ;;
   arch)
-    if ! [ -d "/lib/modules/$(uname -r)" ]; then
-      echo "The kernel was updated: restart the machine, then try again"
-      exit 1
-    fi
+    [ -d "/lib/modules/$(uname -r)" ] || restart_first
     pgrep -x pacman >/dev/null || rm -f /var/lib/pacman/db.lck
     pacman -Sy --needed --noconfirm --noprogressbar docker docker-buildx docker-compose
     ;;
