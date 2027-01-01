@@ -24,6 +24,15 @@ mkdir -p /etc/udev/rules.d
 cat >/etc/udev/rules.d/80-vm.rules <<'END'
 SUBSYSTEM=="net", ATTR{address}=="52:54:00:76:6d:*", ENV{NM_UNMANAGED}="1", ENV{VM_LAN}="1"
 END
+if command -v udevadm >/dev/null; then
+  udevadm control --reload
+  udevadm trigger --settle --action=add --subsystem-match=net --attr-match=address='52:54:00:76:6d:*'
+fi
+if command -v nmcli >/dev/null; then
+  for card in /sys/class/net/*; do
+    case $(cat $card/address) in 52:54:00:76:6d:*) nmcli device set ${card##*/} managed no || : ;; esac
+  done
+fi
 
 if [ -d /run/systemd/system ]; then
   mkdir -p /etc/systemd/network
