@@ -38,7 +38,7 @@ gui: ## Build build/vm-gui.exe, the window
 	mkdir -p build
 	cp gui/target/$(RUST)/release/vm-gui.exe build/
 
-build/vm-run: $(wildcard run/*.go interop/*.go) go.mod
+build/vm-run: $(wildcard run/*.go run/*.sh interop/*.go) go.mod
 	$(LINUX) go build -trimpath -ldflags='-s -w' -o $@ ./run
 
 build/$(QEMU): qemu.sha256
