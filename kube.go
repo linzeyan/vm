@@ -49,7 +49,7 @@ const (
 	k3dCluster      = "vm"
 	k3dServer       = "k3d-vm-server-0"
 	mostNodesInside = 10
-	routeToServices = `sudo ip route replace 10.43.0.0/16 via "$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' ` + k3dServer + `)"`
+	routeToServices = `sudo ip route replace 10.43.0.0/16 via "$(sudo docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' ` + k3dServer + `)"`
 )
 
 func (m *Machine) kubernetes(args []string) error {
