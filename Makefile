@@ -56,15 +56,15 @@ test: unit gui ## Unit tests; those of vm.exe and of the real window run on Wind
 	cd gui && $(RUN) cargo test --locked
 	./test.sh
 
-e2e: build build/$(QEMU) ## Create, use and delete a real machine; about 12 minutes, needs 2 GB of free Windows memory
+e2e: build build/$(QEMU) ## Create, use and delete real machines; needs 5 GB of free Windows memory
 	python3 e2e/e2e.py build/vm.exe
 
 lint: build/vm-run ## Formatting and static checks
 	@test -z "$$($(RUN) gofmt -l .)" || { $(RUN) gofmt -d .; exit 1; }
 	$(GO) vet . ./e2e/handles
-	$(LINUX) go vet ./run ./interop
+	$(LINUX) go vet ./run ./interop ./e2e/speed
 	GOOS=windows $(RUN) golangci-lint run --disable errcheck . ./e2e/handles
-	$(LINUX) golangci-lint run --disable errcheck ./run ./interop
+	$(LINUX) golangci-lint run --disable errcheck ./run ./interop ./e2e/speed
 	cd gui && $(RUN) cargo fmt --check
 	cd gui && $(RUN) cargo clippy --locked --all-targets --target $(RUST) --target x86_64-unknown-linux-musl -- -D warnings
 	@git diff --quiet HEAD && git rev-parse 'HEAD^{tree}' >"$$(git rev-parse --git-path lint-ok)" || true

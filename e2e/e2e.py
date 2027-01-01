@@ -5,7 +5,7 @@ Usage: e2e/e2e.py build/vm.exe           everything, on a new machine that is de
        e2e/e2e.py build/vm.exe drive_c   only these functions, on a machine that is kept for the next time
        e2e/e2e.py build/vm.exe debian    a new machine with this system instead, which is deleted at the end
 Everything goes to %TEMP%\\vm-e2e, not to your own machines. The images stay there for the next run.
-Needs about 2 GB of free Windows memory. Your own machines can stay on. QEMU is the zip next to vm.exe.
+Needs about 5 GB of free Windows memory. Your own machines can stay on. QEMU is the zip next to vm.exe.
 """
 
 import fcntl
@@ -1039,34 +1039,47 @@ def old_machine():
     check("its own SSH server stays on", int(vm("shell", VM, AT_22)[1]) > 0)
 
 
-def docker():
-    """Docker in the machine, and what vm-gui.exe needs of it. Downloads 130 MB."""
-    def start(*args):
-        return subprocess.Popen([EXE, "--json", "docker", VM, *args], env=ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+def until(right, seconds=60):
+    end = time.time() + seconds
+    while time.time() < end and not right():
+        time.sleep(0.1)
+    return right()
 
-    def until(right, seconds=60):
-        end = time.time() + seconds
-        while time.time() < end and not right():
-            time.sleep(0.1)
-        return right()
 
-    def container(name="web"):
-        return next((c for c in now.get("containers", []) if c["name"] == name), {})
+def listen(what, *args, name=VM):
+    """A command that goes on until its stdin is closed."""
+    return subprocess.Popen([EXE, "--json", what, name, *args], env=ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
-    now, log = {}, []
 
-    def listen():
+def watch_all(what, name=VM):
+    """The command, and what its last line said."""
+    watching, now = listen(what, "watch", name=name), {}
+
+    def read_all():
         for line in watching.stdout:
             now.clear()
             now.update(json.loads(line))
 
+    threading.Thread(target=read_all, daemon=True).start()
+    return watching, now
+
+
+def page(address):
+    return run(["/mnt/c/Windows/System32/curl.exe", "-sS", "--max-time", "5", f"http://{address}/"]).stdout.strip()
+
+
+def docker():
+    """Docker in the machine, and what vm-gui.exe needs of it. Downloads 130 MB."""
+    def container(name="web"):
+        return next((c for c in now.get("containers", []) if c["name"] == name), {})
+
+    log = []
     t = time.time()
     code, out, seen = notices("docker", VM, "on", timeout=1200)
     percents = [n["percent"] for n in seen if (n["event"], n.get("code")) == ("downloading", "docker")]
     check(f"docker on ({time.time() - t:.0f} s)", code == 0 and json.loads(vm("--json", "ls")[1])[0]["docker"], (code, out, seen))
     check("it tells how far the download is", percents == sorted(percents) and percents[-1:] == [100] or not percents, percents)
-    watching = start("watch")
-    threading.Thread(target=listen, daemon=True).start()
+    watching, now = watch_all("docker")
     check("watch shows that Docker is on, with nothing in it", until(lambda: now.get("on") and not now["containers"]), now)
 
     code, out, seen = notices("docker", VM, "pull", "busybox", timeout=600)
@@ -1078,12 +1091,12 @@ def docker():
     out = vm("run", VM, f"docker run -d --name web -p 18080:80 -v {folder}:/w busybox sh -c 'echo hello; exec httpd -f -h /w'")
     check("docker works without sudo", out[0] == 0, out)
     check("watch shows the container and its port", until(lambda: container().get("state") == "running" and container()["ports"] == [18080]), now)
-    page = lambda: run(["/mnt/c/Windows/System32/curl.exe", "-sS", "--max-time", "5", "http://localhost:18080/"]).stdout
-    check("a folder of Windows in a container, at localhost", until(lambda: page().strip() == b"page from Windows"), page())
+    check("a folder of Windows in a container, at localhost", until(lambda: page("localhost:18080") == b"page from Windows"), page("localhost:18080"))
+    check("and by its name", until(lambda: page("web.localhost") == b"page from Windows"), (now, page("web.localhost")))
     vm("run", VM, "docker exec -d web timeout 15 sh -c 'while :; do :; done'")
     check("one busy CPU of two is half of the load", until(lambda: 40 <= container().get("load", 0) <= 65), now)
 
-    logs = start("logs", "web")
+    logs = listen("docker", "logs", "web")
     threading.Thread(target=lambda: log.extend(logs.stdout), daemon=True).start()
     check("the log of a container", until(lambda: log == [b"hello\n"]), log)
     vm("run", VM, "docker restart -t 1 web")
@@ -1092,7 +1105,7 @@ def docker():
     check("and ends with the program that asked", logs.wait(timeout=10) == 0)
 
     code, out, err = vm("docker", VM, "off")
-    check("docker off", code == 0 and until(lambda: now.get("on") is False) and page() == b"", (code, out, err, now))
+    check("docker off", code == 0 and until(lambda: now.get("on") is False) and page("localhost:18080") == b"", (code, out, err, now))
     vm("docker", VM, "on")
     check("the container is still there when it is on again", until(lambda: container().get("state") == "exited"), now)
     vm("run", VM, "docker rm -f web; docker image rm busybox")
@@ -1100,6 +1113,98 @@ def docker():
     watching.stdin.close()
     check("watch ends with the program that asked too", watching.wait(timeout=10) == 0)
     vm("docker", VM, "off")
+
+
+def manifest(name, kind, more=""):
+    return f"""apiVersion: apps/v1
+kind: {kind}
+metadata: {{name: {name}}}
+spec:
+  {more}
+  selector: {{matchLabels: {{app: {name}}}}}
+  template:
+    metadata: {{labels: {{app: {name}}}}}
+    spec:
+      containers:
+      - name: httpd
+        image: busybox
+        command: [sh, -c, "echo hello; mkdir -p /w; echo page >/w/index.html; exec httpd -f -h /w"]
+---
+apiVersion: v1
+kind: Service
+metadata: {{name: {name}}}
+spec:
+  selector: {{app: {name}}}
+  ports: [{{port: 80}}]
+""".encode()
+
+
+def ready(now, name):
+    """How many pods of a workload are ready, and how many there should be."""
+    return next(((w["ready"], w["wanted"]) for w in now.get("workloads", []) if w["name"] == name), None)
+
+
+def kubernetes():
+    """Kubernetes in the machine alone, with the images of its Docker. Downloads 120 MB, and Docker if it is not there."""
+    t = time.time()
+    code, out, seen = notices("kubernetes", VM, "on", timeout=1800)
+    check(f"kubernetes on ({time.time() - t:.0f} s)", code == 0 and json.loads(vm("--json", "ls")[1])[0]["kubernetes"], (code, out, seen))
+    watching, now = watch_all("kubernetes")
+    check("watch shows the node", until(lambda: [(n["ready"], n["server"]) for n in now.get("nodes", [])] == [(True, True)], 120), now)
+    out = vm("run", VM, "kubectl apply -f -", stdin=manifest("site", "Deployment", "replicas: 2"))
+    check("kubectl works without sudo, and without a warning", out[0] == 0 and out[2] == "", out)
+    check("two pods run", until(lambda: ready(now, "site") == (2, 2), 180), now)
+    check("the service has a name", until(lambda: page("site.default.k8s.localhost") == b"page"), now.get("services"))
+    check("what Kubernetes itself listens on is not at localhost on Windows", "10250" not in vm("port", VM)[1], vm("port", VM))
+    pod, log = next(p["name"] for p in now["pods"] if p["name"].startswith("site-")), []
+    logs = listen("kubernetes", "logs", "default", pod, "httpd")
+    threading.Thread(target=lambda: log.extend(logs.stdout), daemon=True).start()
+    check("the log of a pod", until(lambda: log == [b"hello\n"]), log)
+    logs.stdin.close()
+    containers, seen = watch_all("docker")
+    check("Docker shows whose container it is, without the empty ones", until(lambda: f"default/{pod}/httpd" in [c["pod"] for c in seen.get("containers", [])])
+          and not [c for c in seen["containers"] if c["name"].startswith("k8s_POD_")], seen)
+    containers.stdin.close()
+    watching.stdin.close()
+    vm("stop", VM)
+    vm("start", VM)
+    watching, now = watch_all("kubernetes")
+    check("everything runs again after a restart", until(lambda: ready(now, "site") == (2, 2), 180) and until(lambda: page("site.default.k8s.localhost") == b"page"), now)
+    code, out, err = vm("kubernetes", VM, "off")
+    check("kubernetes off, with its containers", code == 0 and until(lambda: now.get("on") is False) and vm("run", VM, "docker ps -q")[1] == "", (code, out, err, now))
+    watching.stdin.close()
+
+
+def cluster():
+    """Two machines, one of them the one that is there. Needs 3 GB of free memory more than the others."""
+    vm("kubernetes", VM, "off")
+    t = time.time()
+    code, out, err = vm("cluster", "lot", "new", "--nodes", "2", "--mem", "2G", VM, timeout=1800)
+    check(f"cluster new ({time.time() - t:.0f} s)", code == 0, (code, out, err))
+    try:
+        machines = {m["name"]: m for m in json.loads(vm("--json", "ls")[1])}
+        check("one machine was made for it, the one with more CPUs has the server", [(n, m["cluster"], m["kubernetes"], m["madeForCluster"]) for n, m in sorted(machines.items())]
+              == [(VM, "lot", True, False), ("lot-1", "lot", False, True)], machines)
+        watching, now = watch_all("kubernetes")
+        check("two nodes are ready", until(lambda: [n["ready"] for n in now.get("nodes", [])] == [True, True], 180), now)
+        vm("run", VM, "kubectl delete deployment,service site --ignore-not-found")
+        vm("run", VM, "kubectl apply -f -", stdin=manifest("everywhere", "DaemonSet"))
+        check("a pod runs on each", until(lambda: ready(now, "everywhere") == (2, 2), 300), now)
+        out = vm("run", VM, "for ip in $(kubectl get pods -l app=everywhere -o jsonpath='{.items[*].status.podIP}'); do curl -s --max-time 10 http://$ip/; done")
+        check("the server reaches the pods of both", out[1].split() == ["page", "page"], out)
+        check("the service has a name", until(lambda: page("everywhere.default.k8s.localhost") == b"page"), now.get("services"))
+        watching.stdin.close()
+        watching.wait(timeout=10)
+        code, out, err = vm("cluster", "lot", "stop")
+        check("cluster stop", code == 0 and not tasks("vm-e2e.exe"), (code, out, err, tasks("vm-e2e.exe")))
+        vm("cluster", "lot", "start", timeout=600)
+        watching, now = watch_all("kubernetes")
+        check("everything runs again", until(lambda: ready(now, "everywhere") == (2, 2), 300), now)
+        watching.stdin.close()
+    finally:
+        code, out, err = vm("cluster", "lot", "rm", "--yes", timeout=600)
+    left = [(m["name"], m["cluster"]) for m in json.loads(vm("--json", "ls")[1])]
+    check("cluster rm keeps the machine that was there, without k3s", code == 0 and left == [(VM, "")] and vm("shell", VM, "[ -e /usr/local/bin/k3s ]")[0] == 1, (code, out, err, left))
 
 
 def main():
@@ -1220,6 +1325,8 @@ def main():
     ports()
     watched()
     docker()
+    kubernetes()
+    cluster()
     memory()
     out_of_memory()
     disk_full()
