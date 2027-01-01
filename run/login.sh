@@ -28,7 +28,7 @@ END
 if [ -d /run/systemd/system ]; then
   mkdir -p /etc/systemd/network
   printf '[Match]\nProperty=VM_LAN=1\n\n[Link]\nUnmanaged=yes\n' >/etc/systemd/network/00-vm.network
-  ! systemctl -q is-active systemd-networkd || networkctl reload
+  ! systemctl -q is-active systemd-networkd || systemctl --no-block reload systemd-networkd
   units=vm-login.service
   if [ -e /sys/fs/selinux/enforce ]; then
     restorecon $program.part
