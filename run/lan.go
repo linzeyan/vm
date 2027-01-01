@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os/exec"
 	"strconv"
 	"strings"
 
@@ -24,14 +25,31 @@ func joinLAN() error {
 	for _, card := range cards {
 		if number, ok := strings.CutPrefix(card.HardwareAddr.String(), interop.LANCard); ok {
 			n, err := strconv.ParseUint(number, 16, 8)
+			if err != nil {
+				problems = append(problems, err)
+				continue
+			}
+			name, err := finalName(card.Index)
 			if err == nil {
-				err = setAddress(card.Name, net.ParseIP(interop.LANAddress+strconv.FormatUint(n, 10)))
-				fmt.Println(card.Name)
+				err = setAddress(name, net.ParseIP(interop.LANAddress+strconv.FormatUint(n, 10)))
+				fmt.Println(name)
 			}
 			problems = append(problems, err)
 		}
 	}
 	return errors.Join(problems...)
+}
+
+// finalName is what the card is called once udev, where there is one, has renamed it.
+func finalName(index int) (string, error) {
+	if settle, err := exec.LookPath("udevadm"); err == nil {
+		exec.Command(settle, "settle", "--timeout=30").Run()
+	}
+	card, err := net.InterfaceByIndex(index)
+	if err != nil {
+		return "", err
+	}
+	return card.Name, nil
 }
 
 func setAddress(card string, address net.IP) error {
