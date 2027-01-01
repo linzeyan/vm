@@ -430,7 +430,7 @@ impl App {
     /// Another Kubernetes, or another namespace, can have a thing of the same name.
     fn where_is(&self, space: &str) -> String {
         self.place().map_or(String::new(), |place| {
-            let of = if place.cluster { "叢集 " } else { "" };
+            let of = if place.cluster { "叢集 " } else { " " };
             format!("它在{of}{} 的命名空間 {space}。", place.name)
         })
     }
