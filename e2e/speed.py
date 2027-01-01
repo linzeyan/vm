@@ -41,7 +41,7 @@ def vm(*args, stdin=b"", timeout=1800):
 
 
 def machines():
-    return [m["name"] for m in json.loads(vm("--json", "ls"))]
+    return {m["name"]: m["cluster"] for m in json.loads(vm("--json", "ls"))}
 
 
 def keep(name, found):
@@ -138,6 +138,8 @@ try:
         systems(names, docker=what == "docker")
 finally:
     table()
+    for cluster in set(machines().values()) - {""}:
+        vm("cluster", cluster, "rm", "--yes")
     for m in machines():
         vm("rm", m, "--yes")
     watch.stop(watcher)

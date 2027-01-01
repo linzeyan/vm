@@ -6,7 +6,7 @@ if [ "$1" = off ]; then
   if [ -d /run/systemd/system ]; then
     systemctl disable --now docker.socket docker.service containerd.service
   else
-    rc-update -q del docker default
+    rc-update -q del docker default || true
     rc-service -q docker stop
   fi
   exit

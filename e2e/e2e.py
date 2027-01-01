@@ -1178,10 +1178,10 @@ def kubernetes():
 def cluster():
     """Two machines, one of them the one that is there. Needs 3 GB of free memory more than the others."""
     vm("kubernetes", VM, "off")
-    t = time.time()
-    code, out, err = vm("cluster", "lot", "new", "--nodes", "2", "--mem", "2G", VM, timeout=1800)
-    check(f"cluster new ({time.time() - t:.0f} s)", code == 0, (code, out, err))
     try:
+        t = time.time()
+        code, out, err = vm("cluster", "lot", "new", "--nodes", "2", "--mem", "2G", VM, timeout=1800)
+        check(f"cluster new ({time.time() - t:.0f} s)", code == 0, (code, out, err))
         machines = {m["name"]: m for m in json.loads(vm("--json", "ls")[1])}
         check("one machine was made for it, the one with more CPUs has the server", [(n, m["cluster"], m["kubernetes"], m["madeForCluster"]) for n, m in sorted(machines.items())]
               == [(VM, "lot", True, False), ("lot-1", "lot", False, True)], machines)
@@ -1361,6 +1361,7 @@ def handles():
 def prepare(everything):
     if everything:
         if os.path.exists(f"{DATA}/machines/{VM}/vm.json"):
+            vm("cluster", "lot", "rm", "--yes")
             vm("rm", VM, "--yes")
         for old in [".local/share/vm/machines", "shared", "init", ".ssh"] + [os.path.relpath(path, HOME) for path in glob.glob(f"{DATA}/qemu-*/")]:
             shutil.rmtree(f"{HOME}/{old}", ignore_errors=True)
@@ -1394,6 +1395,7 @@ try:
             globals()[part]()
 finally:
     if not parts and os.path.exists(f"{DATA}/machines/{VM}/vm.json"):
+        vm("cluster", "lot", "rm", "--yes")
         vm("rm", VM, "--yes")
     watch.stop(watcher)
 unexpected = [jump for jump in watch.jumps(HANDLES) if jump not in provoked]

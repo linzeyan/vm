@@ -83,6 +83,8 @@ func (m *Machine) forwardPorts(client *ssh.Client) error {
 	}()
 	settings := m
 	var names *byName
+	var ofDocker bool // The names were made when Docker was on.
+	var tried time.Time
 	for changed := true; ; waitASecond() {
 		asked := time.Now()
 		answer, err := report("")
@@ -94,14 +96,17 @@ func (m *Machine) forwardPorts(client *ssh.Client) error {
 			settings = now
 		}
 		want, wantNames := settings.wantedPorts(answer), settings.Docker || settings.Kubernetes
-		if wantNames && names == nil {
+		if wantNames && (names == nil || settings.Docker && !ofDocker) && time.Since(tried) > 10*time.Second {
+			tried = time.Now()
 			its, end, err := m.byName(client, !m.Docker)
 			if err != nil {
-				return err
+				logEnd("the login for the names", err)
+			} else {
+				defer end.Close()
+				names, ofDocker = its, settings.Docker
 			}
-			defer end.Close()
-			names = its
 		}
+		wantNames = wantNames && names != nil
 		if _, ok := want[http]; wantNames && !ok {
 			want[http] = 0
 		}

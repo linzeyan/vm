@@ -1,6 +1,7 @@
 # Runs inside the machine as root. "on USER" installs k3s if it is not there and starts it, "off" stops it with all that runs
 # in it, "remove" deletes it. The caller sets role to server or agent, and config to its settings.
 set -e
+PATH=$PATH:/usr/local/bin
 exec 9>/run/vm-kube.lock
 flock 9
 bin=/usr/local/bin/k3s
@@ -11,7 +12,7 @@ off)
   if [ -d /run/systemd/system ]; then
     systemctl disable --now $service
   else
-    rc-update -q del $service default
+    rc-update -q del $service default || true
     rc-service -q $service stop
   fi
   k3s-killall.sh
@@ -19,7 +20,9 @@ off)
   exit
   ;;
 remove)
-  [ ! -x /usr/local/bin/$service-uninstall.sh ] || $service-uninstall.sh
+  for service in k3s k3s-agent; do
+    [ ! -x /usr/local/bin/$service-uninstall.sh ] || $service-uninstall.sh
+  done
   rm -rf /etc/rancher /var/lib/rancher
   exit
   ;;
@@ -52,9 +55,10 @@ if ! [ -x $bin ]; then
     echo "$sum  $bin.part" | sha256sum -c
   fi
   chmod 755 $bin.part
+  sync
   mv $bin.part $bin
 fi
-installed=/etc/rancher/k3s/vm-installed
+installed=/etc/rancher/k3s/vm-installed-$service
 if ! [ -e $installed ]; then
   . /etc/os-release
   case $ID in
@@ -67,14 +71,16 @@ if ! [ -e $installed ]; then
 fi
 if [ -d /run/systemd/system ]; then
   systemctl enable $service
-  systemctl restart $service
+  timeout 600 systemctl restart $service
 else
   rc-update -q add $service default
   rc-service -q $service restart 9>&-
 fi
 [ "$role" = server ] || exit 0
 echo "Waiting for Kubernetes"
-timeout 600 sh -c 'until k3s kubectl get --raw /readyz >/dev/null 2>&1; do sleep 1; done'
+tls=/var/lib/rancher/k3s/server/tls
+ask="curl -fs -o /dev/null --max-time 10 --cacert $tls/server-ca.crt --cert $tls/client-admin.crt --key $tls/client-admin.key"
+timeout 600 sh -c "until [ -s $tls/client-admin.key ] && $ask https://127.0.0.1:6443/readyz; do sleep 1; done"
 home=$(eval echo "~$2")
 if ! [ -e "$home/.kube/config" ]; then
   install -d -o "$2" -g "$2" "$home/.kube"

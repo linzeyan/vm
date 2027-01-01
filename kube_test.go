@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json/v2"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 )
@@ -61,6 +63,12 @@ func TestPodIsInTheStateThatKubectlShows(t *testing.T) {
 		}
 	}
 	var p kubePod
+	if err := json.Unmarshal([]byte(`{"spec":{"initContainers":[{"name":"proxy","restartPolicy":"Always"}]},"status":{"phase":"Running","initContainerStatuses":[{"name":"proxy","started":true,"state":{"running":{}}}]}}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.state(); got != "Running" {
+		t.Errorf("a pod with a sidecar is %q", got)
+	}
 	if err := json.Unmarshal([]byte(`{"metadata":{"deletionTimestamp":"2027-01-01T00:00:00Z"},"status":{"phase":"Running"}}`), &p); err != nil {
 		t.Fatal(err)
 	}
@@ -70,16 +78,23 @@ func TestPodIsInTheStateThatKubectlShows(t *testing.T) {
 }
 
 func TestWhatKubernetesTellsIsKept(t *testing.T) {
-	const web = `{"metadata":{"uid":"1","name":"web","namespace":"default"},"spec":{"nodeName":"a","containers":[{"name":"nginx"}]},"status":{"phase":"%s"}}`
+	t.Parallel()
+	const web = `{"metadata":{"uid":"1","name":"web","namespace":"default","resourceVersion":"%s"},"spec":{"nodeName":"a","containers":[{"name":"nginx"}]},"status":{"phase":"%s"}}`
 	more, again := make(chan string), make(chan bool, 1)
+	var after []string // the versions that each question for the pods has
 	k := fakeKube(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("watch") != "1" {
 			t.Errorf("asked for %s", r.URL)
 		}
 		switch r.URL.Path {
 		case "/api/v1/pods":
+			after = append(after, r.URL.Query().Get("resourceVersion"))
 			for line := range more {
-				if line == "end" {
+				switch line {
+				case "end":
+					return
+				case "fail":
+					w.WriteHeader(http.StatusServiceUnavailable)
 					return
 				}
 				fmt.Fprintln(w, line)
@@ -118,7 +133,7 @@ func TestWhatKubernetesTellsIsKept(t *testing.T) {
 			}
 		}
 	}
-	more <- `{"type":"ADDED","object":` + fmt.Sprintf(web, "Pending") + `}`
+	more <- `{"type":"ADDED","object":` + fmt.Sprintf(web, "5", "Pending") + `}`
 	until("everything is seen", func(now inKubernetes) bool {
 		return len(now.Pods) == 1 && len(now.Services) == 2 && len(now.Workloads) == 2 && len(now.Nodes) == 1
 	})
@@ -136,14 +151,102 @@ func TestWhatKubernetesTellsIsKept(t *testing.T) {
 	if a, b := now.Workloads[0], now.Workloads[1]; a.Ready != 1 || a.Wanted != 2 || a.Kind != "deployment" || b.Ready != 3 || b.Wanted != 3 || b.Kind != "daemonset" {
 		t.Errorf("workloads %+v", now.Workloads)
 	}
-	more <- `{"type":"MODIFIED","object":` + fmt.Sprintf(web, "Running") + `}`
+	more <- `{"type":"MODIFIED","object":` + fmt.Sprintf(web, "7", "Running") + `}`
 	until("the pod runs", func(now inKubernetes) bool { return len(now.Pods) == 1 && now.Pods[0].State == "Running" })
 	more <- "end"
+	more <- `{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"9"}}}`
+	more <- "end"
+	more <- `{"type":"ADDED","object":{"metadata":{"uid":"7","name":"new","namespace":"default","resourceVersion":"11"}}}`
+	until("nothing is forgotten when a question ends", func(now inKubernetes) bool {
+		if !now.On || len(now.Pods) == 0 {
+			t.Fatalf("it is gone in between: %+v", now)
+		}
+		return len(now.Pods) == 2
+	})
+	more <- `{"type":"ERROR","object":{"kind":"Status","code":410}}`
+	more <- "end"
+	more <- `{"type":"ADDED","object":{"metadata":{"uid":"7","name":"new","namespace":"default","resourceVersion":"11"}}}`
+	until("what was deleted meanwhile is gone", func(now inKubernetes) bool { return now.On && len(now.Pods) == 1 && now.Pods[0].Name == "new" })
+	more <- "end"
+	more <- "fail"
+	more <- "fail"
 	until("a part that cannot be read makes the rest worthless", func(now inKubernetes) bool { return !now.On })
-	more <- `{"type":"ADDED","object":{"metadata":{"uid":"7","name":"new","namespace":"default"}}}`
-	until("what was deleted meanwhile is gone", func(now inKubernetes) bool { return len(now.Pods) == 1 && now.Pods[0].Name == "new" })
-	more <- `{"type":"DELETED","object":{"metadata":{"uid":"7"}}}`
+	more <- `{"type":"ADDED","object":{"metadata":{"uid":"7","name":"new","namespace":"default","resourceVersion":"11"}}}`
+	until("it is there again", func(now inKubernetes) bool { return now.On && len(now.Pods) == 1 })
+	more <- `{"type":"DELETED","object":{"metadata":{"uid":"7","resourceVersion":"12"}}}`
 	until("the pod is deleted", func(now inKubernetes) bool { return now.On && len(now.Pods) == 0 })
+	if want := []string{"", "7", "9", "", "11", "", ""}; !slices.Equal(after, want) {
+		t.Errorf("asked for the news after %q, not %q", after, want)
+	}
+}
+
+func TestLogOfAPodIsNotRepeated(t *testing.T) {
+	t.Parallel()
+	pods := []string{
+		`{"phase":"Pending","containerStatuses":[{"name":"web","state":{"waiting":{"reason":"ContainerCreating"}}}]}`,
+		`{"phase":"Running","containerStatuses":[{"name":"web","containerID":"a","state":{"running":{}}}]}`,
+		`{"phase":"Running","containerStatuses":[{"name":"web","containerID":"a","state":{"waiting":{"reason":"CrashLoopBackOff"}}}]}`,
+		`{"phase":"Running","containerStatuses":[{"name":"web","containerID":"b","state":{"running":{}}}]}`,
+		`{"phase":"Running","containerStatuses":[{"name":"web","containerID":"b","state":{"running":{}}}]}`,
+		`{"phase":"Succeeded","containerStatuses":[{"name":"web","containerID":"b","state":{"terminated":{"reason":"Completed"}}}]}`,
+	}
+	var asked []string
+	k := fakeKube(t, func(w http.ResponseWriter, r *http.Request) {
+		switch query := r.URL.Query(); r.URL.Path {
+		case "/api/v1/namespaces/default/pods/web-1":
+			if len(pods) == 0 {
+				t.Error("it goes on after the end of the pod")
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			fmt.Fprintf(w, `{"spec":{"containers":[{"name":"web"}]},"status":%s}`, pods[0])
+			pods = pods[1:]
+		case "/api/v1/namespaces/default/pods/web-1/log":
+			since := query.Get("sinceTime")
+			if at, err := time.Parse(time.RFC3339, since); err == nil && time.Since(at).Abs() < 10*time.Second {
+				since = "just now"
+			}
+			asked = append(asked, query.Get("container")+query.Get("tailLines")+since)
+			fmt.Fprintf(w, "log %d\n", len(asked))
+		default:
+			t.Errorf("asked for %s", r.URL)
+		}
+	})
+	var out bytes.Buffer
+	if err := k.log(&out, "default", "web-1", "web", 100); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"web100", "web", "webjust now"}; !slices.Equal(asked, want) || out.String() != "log 1\nlog 2\nlog 3\n" {
+		t.Errorf("asked for %q and got %q", asked, out.String())
+	}
+	pods = []string{`{"phase":"Running"}`}
+	if err := k.log(&out, "default", "web-1", "db", 100); err == nil {
+		t.Error("a container that is not there has a log")
+	}
+}
+
+func TestNodeIsForgottenWithItsPassword(t *testing.T) {
+	status := map[string]int{
+		"/api/v1/nodes/kube-2": http.StatusNotFound,
+		"/api/v1/namespaces/kube-system/secrets/kube-2.node-password.k3s": http.StatusOK,
+	}
+	var asked []string
+	k := fakeKube(t, func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.Method+" "+r.URL.Path)
+		w.WriteHeader(status[r.URL.Path])
+		fmt.Fprint(w, `{"message":"why"}`)
+	})
+	if err := k.forgetNode("kube-2"); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"DELETE /api/v1/nodes/kube-2", "DELETE /api/v1/namespaces/kube-system/secrets/kube-2.node-password.k3s"}
+	if !slices.Equal(asked, want) {
+		t.Errorf("asked for %q", asked)
+	}
+	status["/api/v1/nodes/kube-2"] = http.StatusForbidden
+	if err := k.forgetNode("kube-2"); err == nil || err.Error() != "why" {
+		t.Errorf("got %v", err)
+	}
 }
 
 func TestServerOfAClusterStaysWhereItIs(t *testing.T) {

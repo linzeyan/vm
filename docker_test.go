@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/http"
@@ -273,6 +274,14 @@ func TestLogsOfSeveralSayWhichCannotBeRead(t *testing.T) {
 	why := "configured logging driver does not support reading"
 	if want := []string{"job | " + why, "web | one", "web | two", "web | " + why}; !slices.Equal(lines, want) {
 		t.Errorf("got %q", lines)
+	}
+	out.Reset()
+	over := func(to io.Writer, name string, _ int) error {
+		_, err := fmt.Fprint(to, "done\n")
+		return err
+	}
+	if err := logsOfSeveral(&out, []string{"web"}, over); err != nil || out.String() != "web | done\n" {
+		t.Errorf("got %q and %v from a log that is over", out.String(), err)
 	}
 }
 

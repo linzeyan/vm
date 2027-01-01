@@ -11,10 +11,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // writeSSHConfig lets ssh.exe and VS Code connect to every machine as vm-NAME.
 func writeSSHConfig() error {
+	unlock, err := lockFile(filepath.Join(dataDir(), "ssh_config.lock"), 30*time.Second)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	all, err := machines()
 	if err != nil {
 		return err

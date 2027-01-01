@@ -575,13 +575,20 @@ func logsOfSeveral(to io.Writer, names []string, follow func(to io.Writer, name 
 				defer writing.Unlock()
 				fmt.Fprintf(to, "%s | %s\n", name, bytes.TrimSuffix(line, []byte("\n")))
 			}
-			for from := bufio.NewReader(lines); problems[i] == nil; {
-				var line []byte
-				if line, problems[i] = from.ReadBytes('\n'); len(line) > 0 {
+			for from := bufio.NewReader(lines); ; {
+				line, err := from.ReadBytes('\n')
+				if len(line) > 0 {
 					write(line)
 				}
+				if errors.Is(err, io.EOF) {
+					return
+				}
+				if err != nil {
+					problems[i] = err
+					write([]byte(err.Error()))
+					return
+				}
 			}
-			write([]byte(problems[i].Error()))
 		})
 	}
 	all.Wait()

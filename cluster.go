@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -24,12 +25,12 @@ func clusterCommand(name, what string, args []string) error {
 	if err := checkName(name); err != nil {
 		return err
 	}
+	if what == "new" {
+		return newCluster(name, args)
+	}
 	members, err := clusterMembers(name)
 	if err != nil {
 		return err
-	}
-	if what == "new" {
-		return newCluster(name, members, args)
 	}
 	args, yes := takeFlag(args, "--yes", what == "rm")
 	if len(args) > 0 {
@@ -75,7 +76,16 @@ func forAll(all []*Machine, do func(i int, m *Machine) error) error {
 }
 
 // newCluster goes on with one that is not complete.
-func newCluster(name string, members []*Machine, args []string) error {
+func newCluster(name string, args []string) error {
+	unlock, err := waitForLock(filepath.Join(dataDir(), "clusters.lock"), "a cluster")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	members, err := clusterMembers(name)
+	if err != nil {
+		return err
+	}
 	size := &Machine{System: defaultSystem, User: defaultUser, CPUs: 1, MemoryMB: 3072, DiskGB: 20}
 	nodes := 0
 	flags, err := size.sizeFlags(args, smallestDiskGB, func(flags *flag.FlagSet) {
@@ -221,12 +231,20 @@ func startCluster(name string, members []*Machine) error {
 	if err != nil {
 		return err
 	}
+	api, err := newKubeAPI(clients[at])
+	if err != nil {
+		return err
+	}
+	defer api.CloseIdleConnections()
 	return forAll(members, func(i int, m *Machine) error {
 		if m.Joined {
 			return nil
 		}
 		tell("kubernetes", "setting up %s", m.Name)
 		if err := copyK3s(clients[at], clients[i]); err != nil {
+			return err
+		}
+		if err := api.forgetNode(m.Name); err != nil {
 			return err
 		}
 		config := fmt.Sprintf(kubeOfAgent, server.lanAddress(), token, m.lanAddress(), cards[i])
@@ -307,6 +325,31 @@ func copyK3s(from, to *ssh.Client) error {
 	return err
 }
 
+// removeNode deletes a machine, and its node if the cluster is on.
+func (m *Machine) removeNode() error {
+	if err := m.remove(); err != nil {
+		return err
+	}
+	members, err := clusterMembers(m.Cluster)
+	if err != nil || len(members) == 0 {
+		return err
+	}
+	server := serverOf(members)
+	if !server.Kubernetes || !server.running() {
+		return nil
+	}
+	client, err := server.waitForLogin()
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	api, err := newKubeAPI(client)
+	if err != nil {
+		return err
+	}
+	return api.forgetNode(m.Name)
+}
+
 // leaveCluster deletes the machine if it was made for the cluster.
 func (m *Machine) leaveCluster() error {
 	if m.Made {
@@ -317,12 +360,11 @@ func (m *Machine) leaveCluster() error {
 		return err
 	}
 	defer client.Close()
-	role := roleAgent
-	if m.Kubernetes {
-		role = roleServer
-	}
-	if err := m.runKubeScript(client, role, "", "remove"); err != nil {
+	if err := m.runKubeScript(client, roleAgent, "", "remove"); err != nil {
 		return err
+	}
+	if err := m.unplug(); err != nil {
+		tell("warning", "%s is still in the network of the clusters until it is restarted: %v", m.Name, err)
 	}
 	return m.change(func() { m.Kubernetes, m.Cluster, m.Node, m.Joined = false, "", 0, false })
 }

@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"cmp"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"io"
@@ -27,7 +28,11 @@ func showFiles(process, path string) error {
 	if err != nil {
 		return err
 	}
-	return json.MarshalWrite(os.Stdout, seen)
+	return writeFiles(os.Stdout, seen)
+}
+
+func writeFiles(to io.Writer, seen interop.Files) error {
+	return json.MarshalWrite(to, seen, jsontext.AllowInvalidUTF8(true)) // A name can be any bytes.
 }
 
 func lookAt(path string) (interop.Files, error) {

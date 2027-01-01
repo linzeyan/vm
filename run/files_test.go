@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,6 +39,16 @@ func TestFilesOfAFolder(t *testing.T) {
 	}
 	if _, err := lookAt(at("gone")); err == nil {
 		t.Error("what is not there is no error")
+	}
+}
+
+func TestANameThatIsNoTextDoesNotHideTheOthers(t *testing.T) {
+	var out bytes.Buffer
+	if err := writeFiles(&out, interop.Files{Path: "/", Folder: true, Entries: []interop.File{{Name: "caf\xe9"}, {Name: "web"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); !strings.Contains(got, "caf\ufffd") || !strings.Contains(got, `"web"`) {
+		t.Errorf("got %s", got)
 	}
 }
 

@@ -145,7 +145,15 @@ func kubeAPIWith(config []byte, dial func(network, address string) (net.Conn, er
 }
 
 func (k *kubeAPI) get(path string, query url.Values) (*http.Response, error) {
-	r, err := k.Get("https://" + kubeServer + path + "?" + query.Encode())
+	return k.ask(http.MethodGet, path+"?"+query.Encode())
+}
+
+func (k *kubeAPI) ask(method, path string) (*http.Response, error) {
+	request, err := http.NewRequest(method, "https://"+kubeServer+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	r, err := k.Do(request)
 	if err != nil || r.StatusCode == http.StatusOK {
 		return r, err
 	}
@@ -154,7 +162,26 @@ func (k *kubeAPI) get(path string, query url.Values) (*http.Response, error) {
 		Message string `json:"message"`
 	}
 	json.UnmarshalRead(r.Body, &problem)
-	return nil, errors.New(cmp.Or(problem.Message, r.Status))
+	err = errors.New(cmp.Or(problem.Message, r.Status))
+	if r.StatusCode == http.StatusNotFound {
+		err = problemf("missing", "%w", err)
+	}
+	return nil, err
+}
+
+// forgetNode makes room for another machine of this name: k3s only takes a node back that still has its old password.
+func (k *kubeAPI) forgetNode(name string) error {
+	for _, path := range []string{"/api/v1/nodes/" + name, "/api/v1/namespaces/kube-system/secrets/" + name + ".node-password.k3s"} {
+		r, err := k.ask(http.MethodDelete, path)
+		if p, ok := errors.AsType[problem](err); ok && p.code == "missing" {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		r.Body.Close()
+	}
+	return nil
 }
 
 func (k *kubeAPI) services() ([]service, error) {
@@ -237,16 +264,22 @@ type (
 		Namespace         string            `json:"namespace"`
 		CreationTimestamp time.Time         `json:"creationTimestamp"`
 		DeletionTimestamp time.Time         `json:"deletionTimestamp"`
+		ResourceVersion   string            `json:"resourceVersion"`
 		Labels            map[string]string `json:"labels"`
 	}
 	kubeContainer struct {
-		Name  string `json:"name"`
-		Image string `json:"image"`
+		Name          string `json:"name"`
+		Image         string `json:"image"`
+		RestartPolicy string `json:"restartPolicy"`
 	}
 	kubeContainerStatus struct {
-		Ready        bool `json:"ready"`
-		RestartCount int  `json:"restartCount"`
+		Name         string `json:"name"`
+		ContainerID  string `json:"containerID"` // the last one, also after it has ended
+		Ready        bool   `json:"ready"`
+		Started      bool   `json:"started"`
+		RestartCount int    `json:"restartCount"`
 		State        struct {
+			Running *struct{} `json:"running"`
 			Waiting *struct {
 				Reason string `json:"reason"`
 			} `json:"waiting"`
@@ -259,8 +292,9 @@ type (
 	kubePod struct {
 		Metadata kubeMeta `json:"metadata"`
 		Spec     struct {
-			NodeName   string          `json:"nodeName"`
-			Containers []kubeContainer `json:"containers"`
+			NodeName       string          `json:"nodeName"`
+			InitContainers []kubeContainer `json:"initContainers"`
+			Containers     []kubeContainer `json:"containers"`
 		} `json:"spec"`
 		Status struct {
 			Phase                 string                `json:"phase"`
@@ -321,7 +355,10 @@ func (p *kubePod) state() string {
 		return "Terminating"
 	}
 	for _, s := range p.Status.InitContainerStatuses {
+		goesOn := func(c kubeContainer) bool { return c.Name == s.Name && c.RestartPolicy == "Always" }
 		switch {
+		case s.Started && slices.ContainsFunc(p.Spec.InitContainers, goesOn): // It runs next to the others.
+			continue
 		case s.State.Terminated != nil && s.State.Terminated.ExitCode == 0:
 			continue
 		case s.State.Terminated != nil:
@@ -518,27 +555,51 @@ func (s *kubeSeen) now() inKubernetes {
 
 // follow tells all that there is of a kind, and then what changes. When Kubernetes is gone it waits for it.
 func (k *kubeAPI) follow(kind string, news chan<- func(*kubeSeen)) {
+	version := "" // of the last news
 	for ; ; time.Sleep(time.Second) {
-		r, err := k.get(kubePaths[kind], url.Values{"watch": {"1"}})
-		if err == nil {
+		query := url.Values{"watch": {"1"}, "allowWatchBookmarks": {"1"}}
+		if version != "" {
+			query.Set("resourceVersion", version)
+		}
+		r, err := k.get(kubePaths[kind], query)
+		switch {
+		case err != nil && version != "":
+			version = ""
+			continue
+		case err != nil:
+			news <- func(s *kubeSeen) { s.forget(kind) }
+			continue
+		case version == "":
 			news <- func(s *kubeSeen) { s.forget(kind); s.follows[kind] = true }
-			for events := jsontext.NewDecoder(r.Body); ; {
-				var event struct {
-					Type   string         `json:"type"`
-					Object jsontext.Value `json:"object"`
-				}
-				if json.UnmarshalDecode(events, &event) != nil || event.Type == "ERROR" {
-					break
-				}
-				news <- func(s *kubeSeen) {
-					if err := s.hear(kind, event.Type, event.Object); err != nil {
-						logEnd(kind, err)
-					}
+		}
+		for events := jsontext.NewDecoder(r.Body); ; {
+			var event struct {
+				Type   string         `json:"type"`
+				Object jsontext.Value `json:"object"`
+			}
+			if json.UnmarshalDecode(events, &event) != nil {
+				break // Kubernetes ends each watch after a while.
+			}
+			if event.Type == "ERROR" { // That version is too old.
+				version = ""
+				break
+			}
+			var its struct {
+				Metadata kubeMeta `json:"metadata"`
+			}
+			if json.Unmarshal(event.Object, &its) == nil {
+				version = its.Metadata.ResourceVersion
+			}
+			if event.Type == "BOOKMARK" {
+				continue
+			}
+			news <- func(s *kubeSeen) {
+				if err := s.hear(kind, event.Type, event.Object); err != nil {
+					logEnd(kind, err)
 				}
 			}
-			r.Body.Close()
 		}
-		news <- func(s *kubeSeen) { s.forget(kind) }
+		r.Body.Close()
 	}
 }
 
@@ -627,34 +688,57 @@ func (m *Machine) podLogs(namespace, name string, containers []string) error {
 	return logsOfSeveral(os.Stdout, containers, log)
 }
 
-// log goes on when the container is started again.
+// log goes on when the container is started again. Until then Kubernetes still has the log of the one that ended.
 func (k *kubeAPI) log(to io.Writer, namespace, name, container string, lines int) error {
-	query := url.Values{"follow": {"true"}, "container": {container}, "tailLines": {strconv.Itoa(lines)}}
 	path := "/api/v1/namespaces/" + url.PathEscape(namespace) + "/pods/" + url.PathEscape(name)
+	last, ended := "", time.Time{}
 	for ; ; time.Sleep(time.Second) {
-		began := time.Now()
-		r, err := k.get(path+"/log", query)
-		if err == nil {
-			_, err = io.Copy(to, r.Body)
-			r.Body.Close()
+		r, err := k.get(path, nil)
+		if err != nil {
+			return err
+		}
+		var its kubePod
+		err = json.UnmarshalRead(r.Body, &its)
+		r.Body.Close()
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(its.Spec.Containers, func(c kubeContainer) bool { return c.Name == container }) {
+			return fmt.Errorf("%s has no container %s", name, container)
+		}
+		over := its.Status.Phase == "Succeeded" || its.Status.Phase == "Failed"
+		var now kubeContainerStatus
+		if i := slices.IndexFunc(its.Status.ContainerStatuses, func(s kubeContainerStatus) bool { return s.Name == container }); i >= 0 {
+			now = its.Status.ContainerStatuses[i]
+		}
+		query := url.Values{"follow": {"true"}, "container": {container}}
+		switch {
+		case now.ContainerID == "" || now.ContainerID == last && now.State.Running == nil:
+			if over {
+				return nil
+			}
+			continue
+		case last == "":
+			query.Set("tailLines", strconv.Itoa(lines))
+		case now.ContainerID == last:
+			clock, err := http.ParseTime(r.Header.Get("Date"))
 			if err != nil {
 				return err
 			}
-			query.Del("tailLines")
-			query.Set("sinceTime", began.UTC().Format(time.RFC3339))
+			query.Set("sinceTime", clock.Add(-time.Since(ended)).UTC().Format(time.RFC3339))
 		}
-		r, gone := k.get(path, nil)
-		if gone != nil {
-			return gone
-		}
-		var its kubePod
-		gone = json.UnmarshalRead(r.Body, &its)
-		r.Body.Close()
-		if gone != nil {
-			return gone
-		}
-		if its.Status.Phase == "Succeeded" || its.Status.Phase == "Failed" {
+		r, err = k.get(path+"/log", query)
+		if err != nil && over {
 			return err
 		}
+		if err != nil {
+			continue
+		}
+		_, err = io.Copy(to, r.Body)
+		r.Body.Close()
+		if err != nil {
+			return err
+		}
+		last, ended = now.ContainerID, time.Now()
 	}
 }

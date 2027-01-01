@@ -153,6 +153,36 @@ func TestHalfMadeMachineIsNotListed(t *testing.T) {
 	}
 }
 
+func TestMachinesCanBeDeletedAtOnce(t *testing.T) {
+	useTempHome(t)
+	config := filepath.Join(os.Getenv("USERPROFILE"), ".ssh", "config")
+	if err := os.MkdirAll(filepath.Dir(config), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for round := range 20 {
+		if err := os.WriteFile(config, []byte("Host mine\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var all []*Machine
+		for _, name := range []string{"a", "b", "c", "d"} {
+			m := &Machine{Name: name, System: "debian", User: "me"}
+			if err := errors.Join(os.MkdirAll(m.path(""), 0o700), os.WriteFile(m.path(hostKey), []byte("key\n"), 0o600), m.save()); err != nil {
+				t.Fatal(err)
+			}
+			all = append(all, m)
+		}
+		if err := forAll(all, func(_ int, m *Machine) error { return m.remove() }); err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		if left := names(t, filepath.Join(dataDir(), "machines")); len(left) != 0 {
+			t.Fatalf("round %d leaves %q", round, left)
+		}
+		if kept, err := os.ReadFile(config); err != nil || !strings.Contains(string(kept), "Host mine\n") {
+			t.Fatalf("round %d: the user's file has %q now, %v", round, kept, err)
+		}
+	}
+}
+
 // Two QEMU processes on one disk image destroy it.
 func TestLockKeepsOthersOut(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lock")

@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -35,6 +37,25 @@ func (m *Machine) plugIn() error {
 	return err
 }
 
+// unplug takes that card away again, its number may soon be that of another machine.
+func (m *Machine) unplug() error {
+	if _, err := m.qmp("device_del", map[string]any{"id": "lan-card"}); err != nil {
+		return err
+	}
+	for range 20 {
+		all, err := m.qmp("qom-list", map[string]any{"path": "/machine/peripheral"})
+		if err != nil {
+			return err
+		}
+		if !bytes.Contains(all, []byte(`"lan-card"`)) {
+			_, err = m.qmp("netdev_del", map[string]any{"id": "lan"})
+			return err
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return errors.New("the network card for the cluster is still in use")
+}
+
 // lanMTU is how long a packet can be. Each one costs QEMU and us a few system calls, however long it is.
 const lanMTU = 9000
 
@@ -42,10 +63,10 @@ const lanMTU = 9000
 func (m *Machine) connectMachines() {
 	var lan *lan
 	for ; ; time.Sleep(time.Second) {
-		if now, err := openMachine(m.Name); err != nil || now.Node == 0 {
-			continue
-		}
 		if lan == nil {
+			if now, err := openMachine(m.Name); err != nil || now.Node == 0 {
+				continue
+			}
 			if _, err := lockFile(lanLock(), 0); err != nil {
 				continue
 			}

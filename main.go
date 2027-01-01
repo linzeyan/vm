@@ -254,6 +254,9 @@ func run(args []string) (int, error) {
 		if m.Cluster != "" && m.Kubernetes {
 			return 1, problemf("cluster", "%s has the server of the cluster %s, delete all of it: vm cluster %s rm", m.Name, m.Cluster, m.Cluster)
 		}
+		if m.Cluster != "" {
+			return 0, m.removeNode()
+		}
 		return 0, m.remove()
 	}
 	return 2, errUsage

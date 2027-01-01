@@ -119,16 +119,20 @@ func (m *Machine) checkFolder() error {
 }
 
 func (m *Machine) load() error {
-	b, err := os.ReadFile(m.path(settingsFile))
-	if err != nil {
-		return err
+	var wrong error
+	for range 50 {
+		b, err := os.ReadFile(m.path(settingsFile))
+		if errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		saved := Machine{Name: m.Name, System: defaultSystem, User: defaultUser}
+		if wrong = cmp.Or(err, json.Unmarshal(b, &saved)); wrong == nil {
+			*m = saved
+			return nil
+		}
+		time.Sleep(20 * time.Millisecond) // Another command may be in the middle of writing or deleting it.
 	}
-	saved := Machine{Name: m.Name, System: defaultSystem, User: defaultUser}
-	if err := json.Unmarshal(b, &saved); err != nil {
-		return fmt.Errorf("%s: %w", m.path(settingsFile), err)
-	}
-	*m = saved
-	return nil
+	return fmt.Errorf("%s: %w", m.path(settingsFile), wrong)
 }
 
 func machines() ([]*Machine, error) {
@@ -139,6 +143,9 @@ func machines() ([]*Machine, error) {
 	all := make([]*Machine, 0, len(files))
 	for _, f := range files {
 		m, err := openMachine(filepath.Base(filepath.Dir(f)))
+		if p, ok := errors.AsType[problem](err); ok && p.code == "missing" {
+			continue // Another command has just deleted it.
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -404,14 +411,7 @@ func (m *Machine) remove() error {
 
 // lock keeps other vm commands away from the machine, and reads what they changed before.
 func (m *Machine) lock() (func(), error) {
-	unlock, err := lockFile(m.path("lock"), time.Second)
-	if errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
-		tell("waiting", "waiting for another vm command that is busy with %s", m.Name)
-		unlock, err = lockFile(m.path("lock"), 30*time.Minute)
-	}
-	if errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
-		return nil, problemf("busy", "another vm command is busy with %s", m.Name)
-	}
+	unlock, err := waitForLock(m.path("lock"), m.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -437,6 +437,18 @@ func lockFile(path string, wait time.Duration) (func(), error) {
 			return nil, &fs.PathError{Op: "lock", Path: path, Err: err}
 		}
 	}
+}
+
+func waitForLock(path, what string) (func(), error) {
+	unlock, err := lockFile(path, time.Second)
+	if errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		tell("waiting", "waiting for another vm command that is busy with %s", what)
+		unlock, err = lockFile(path, 30*time.Minute)
+	}
+	if errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		return nil, problemf("busy", "another vm command is busy with %s", what)
+	}
+	return unlock, err
 }
 
 // retry gives virus scanners and exiting processes time to let go of a file.
