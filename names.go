@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -45,7 +46,7 @@ func (m *Machine) byName(client *ssh.Client, isNew bool) (*byName, io.Closer, er
 	services := func() ([]service, error) {
 		if now, err := openMachine(m.Name); err == nil && now.KubernetesNodes > 1 {
 			if _, err := output(client, routeToServices); err != nil {
-				return nil, err
+				return nil, errors.New("its node does not run yet")
 			}
 		}
 		api, err := newKubeAPI(client)
