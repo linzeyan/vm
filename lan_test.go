@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -15,7 +17,7 @@ func TestLANLeadsFramesToTheirMachine(t *testing.T) {
 	for _, name := range []string{"a", "b", "c"} {
 		ours, theirs := net.Pipe()
 		cables[name] = theirs
-		l.join(name, ours)
+		l.join(name, time.Time{}, ours)
 		defer theirs.Close()
 	}
 	const all = "\xff\xff\xff\xff\xff\xff"
@@ -55,13 +57,13 @@ func TestLANLeadsFramesToTheirMachine(t *testing.T) {
 	see("a frame for a machine that has said nothing yet", "", "are you there?", "are you there?")
 
 	cables["b"].Close()
-	for l.has("b") {
+	for l.port("b") != nil {
 		time.Sleep(time.Millisecond)
 	}
 	ours, theirs := net.Pipe()
 	cables["b"] = theirs
 	defer theirs.Close()
-	l.join("b", ours)
+	l.join("b", time.Time{}, ours)
 	send("a", card("b"), "again")
 	see("a frame for b after it was off, which can be in another place", "", "again", "again")
 
@@ -72,6 +74,77 @@ func TestLANLeadsFramesToTheirMachine(t *testing.T) {
 	if text := got("b"); text != "nobody reads this" {
 		t.Errorf("b gets %q after a flood", text)
 	}
+}
+
+// QEMU on Windows takes the card of a machine away without ending the connection.
+func TestLANFollowsItsMachines(t *testing.T) {
+	useTempHome(t)
+	m := &Machine{Name: "a", Node: 1}
+	if err := os.MkdirAll(m.path(""), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	plugIn := func() (net.Listener, chan net.Conn) {
+		t.Helper()
+		socket, err := net.Listen("unix", m.path(lanSocket))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cables := make(chan net.Conn, 9)
+		go func() {
+			for {
+				c, err := socket.Accept()
+				if err != nil {
+					return
+				}
+				cables <- c
+			}
+		}()
+		return socket, cables
+	}
+	wait := func(cables chan net.Conn) net.Conn {
+		t.Helper()
+		select {
+		case c := <-cables:
+			return c
+		case <-time.After(5 * time.Second):
+			t.Fatal("the switch does not connect")
+			return nil
+		}
+	}
+
+	l := newLAN()
+	l.follow(m)
+	if l.port("a") != nil {
+		t.Error("a machine without a card is connected")
+	}
+	socket, cables := plugIn()
+	l.follow(m)
+	first := wait(cables)
+	defer first.Close()
+	l.follow(m)
+	if len(cables) != 0 {
+		t.Error("a machine that is connected gets a second connection")
+	}
+
+	socket.Close()
+	l.follow(m)
+	if l.port("a") != nil {
+		t.Error("a machine whose card is gone is still connected")
+	}
+	first.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := first.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Errorf("its connection is not ended: %v", err)
+	}
+
+	socket, cables = plugIn()
+	l.follow(m)
+	second := wait(cables)
+	defer second.Close()
+	socket.Close()
+	socket, cables = plugIn()
+	defer socket.Close()
+	l.follow(m)
+	wait(cables).Close()
 }
 
 func TestLANCardTellsTheAddress(t *testing.T) {

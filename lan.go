@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
@@ -77,12 +78,7 @@ func (m *Machine) connectMachines() {
 			continue
 		}
 		for _, m := range all {
-			if m.Node == 0 || lan.has(m.Name) {
-				continue
-			}
-			if c, err := net.DialTimeout("unix", m.path(lanSocket), time.Second); err == nil {
-				lan.join(m.Name, c)
-			}
+			lan.follow(m)
 		}
 	}
 }
@@ -95,25 +91,46 @@ type lan struct {
 }
 
 type lanPort struct {
-	out  chan []byte // closed when the machine is gone
-	gone bool
+	cable net.Conn
+	since time.Time   // when QEMU made its socket
+	out   chan []byte // closed when the machine is gone
+	gone  bool
 }
 
 func newLAN() *lan { return &lan{ports: map[string]*lanPort{}, seen: map[[6]byte]*lanPort{}} }
 
-func (l *lan) has(name string) bool {
+func (l *lan) port(name string) *lanPort {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.ports[name] != nil
+	return l.ports[name]
 }
 
-func (l *lan) join(name string, c net.Conn) {
-	p := &lanPort{out: make(chan []byte, 512)}
+// follow connects a machine when it gets its card. The connection does not end when QEMU takes that away, its socket is gone then.
+func (l *lan) follow(m *Machine) {
+	var since time.Time
+	if socket, err := os.Stat(m.path(lanSocket)); err == nil {
+		since = socket.ModTime()
+	}
+	if p := l.port(m.Name); p != nil {
+		if p.since.Equal(since) {
+			return
+		}
+		l.leave(m.Name, p)
+	}
+	if m.Node == 0 || since.IsZero() {
+		return
+	}
+	if c, err := net.DialTimeout("unix", m.path(lanSocket), time.Second); err == nil {
+		l.join(m.Name, since, c)
+	}
+}
+
+func (l *lan) join(name string, since time.Time, c net.Conn) {
+	p := &lanPort{cable: c, since: since, out: make(chan []byte, 512)}
 	l.mu.Lock()
 	l.ports[name] = p
 	l.mu.Unlock()
 	go func() {
-		defer c.Close()
 		to := bufio.NewWriterSize(c, 1<<18)
 		for frame := range p.out {
 			_, err := to.Write(frame)
@@ -145,6 +162,7 @@ func (l *lan) leave(name string, p *lanPort) {
 		return
 	}
 	p.gone = true
+	p.cable.Close()
 	close(p.out)
 	delete(l.ports, name)
 	for card, at := range l.seen {
