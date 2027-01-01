@@ -49,19 +49,21 @@ END
       modprobe xt_addrtype || restart_first
     fi
     curl -fsS --retry 3 -o /etc/yum.repos.d/docker-ce.repo "$from/$ID/docker-ce.repo"
-    dnf -y --setopt=install_weak_deps=0 install $official
+    watched docker "/var/cache/dnf /var/cache/libdnf5" dnf -y --setopt=install_weak_deps=0 install $official
     ;;
   opensuse*)
-    ZYPP_LOCK_TIMEOUT=600 zypper --non-interactive install --no-recommends docker docker-buildx docker-compose
+    export ZYPP_LOCK_TIMEOUT=600
+    watched docker "/var/cache/zypp/packages /var/adm/mount" \
+      zypper --non-interactive install --no-recommends docker docker-buildx docker-compose
     systemctl mask docker.socket
     ;;
   arch)
     [ -d "/lib/modules/$(uname -r)" ] || restart_first
     pgrep -x pacman >/dev/null || rm -f /var/lib/pacman/db.lck
-    pacman -Sy --needed --noconfirm --noprogressbar docker docker-buildx docker-compose
+    watched docker /var/cache/pacman/pkg pacman -Sy --needed --noconfirm --noprogressbar docker docker-buildx docker-compose
     ;;
   alpine)
-    apk --wait 600 add docker docker-cli-buildx docker-cli-compose
+    watched docker "" apk --wait 600 --progress-fd 1 add docker docker-cli-buildx docker-cli-compose
     ;;
   *)
     echo "vm cannot install Docker in $ID"
@@ -77,4 +79,10 @@ else
   addgroup "$2" docker
   rc-update -q add docker default
   rc-service -q docker start 9>&-
+  for _ in $(seq 300); do
+    ! docker version >/dev/null 2>&1 || exit 0
+    sleep 1
+  done
+  echo "Docker does not answer"
+  exit 1
 fi

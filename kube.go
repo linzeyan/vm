@@ -104,7 +104,7 @@ func (m *Machine) runKubeScript(client *ssh.Client, role, config, what string) e
 	if !asJSON {
 		output.to = io.MultiWriter(os.Stdout, log)
 	}
-	script := fmt.Sprintf("role=%s\nconfig=%s\npatience=%.0f\n%s", role, quote(config), m.kubePatience().Seconds(), kubeScript)
+	script := fmt.Sprintf("role=%s\nconfig=%s\npatience=%.0f\n%s", role, quote(config), m.kubePatience().Seconds(), commonScript+kubeScript)
 	code, err := m.shell(client, fmt.Sprintf("sudo bash -c %s kube %s %s 2>&1", quote(script), what, m.User), nil, output)
 	if err == nil && code != 0 {
 		err = fmt.Errorf("exit code %d", code)

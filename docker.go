@@ -29,8 +29,12 @@ import (
 	"vm/interop"
 )
 
-//go:embed docker.sh
-var dockerScript string
+var (
+	//go:embed common.sh
+	commonScript string
+	//go:embed docker.sh
+	dockerScript string
+)
 
 const dockerSocket = "/run/docker.sock"
 
@@ -74,7 +78,7 @@ func (m *Machine) switchDocker(to string) error {
 	if !asJSON {
 		output.to = io.MultiWriter(os.Stdout, log)
 	}
-	command := fmt.Sprintf("sudo bash -c %s docker %s %s 2>&1", quote(dockerScript), to, m.User)
+	command := fmt.Sprintf("sudo bash -c %s docker %s %s 2>&1", quote(commonScript+dockerScript), to, m.User)
 	code, err := m.shell(client, command, nil, output)
 	if err == nil && code != 0 {
 		err = fmt.Errorf("exit code %d", code)
@@ -698,49 +702,97 @@ func (m *Machine) pullImage(name string) error {
 		return err
 	}
 	defer client.Close()
+	return pull(client, name)
+}
+
+// pull has a terminal: only there Docker tells how many bytes of each layer it has.
+func pull(client *ssh.Client, name string) error {
 	s, err := client.NewSession()
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	var problems bytes.Buffer
-	s.Stderr = &problems
 	out, err := s.StdoutPipe()
 	if err != nil {
+		return err
+	}
+	if err := s.RequestPty("xterm", 500, 200, nil); err != nil {
 		return err
 	}
 	if err := s.Start("docker pull -- " + quote(name)); err != nil {
 		return err
 	}
 	notice{Event: "pulling", Code: name, Text: "downloading " + name}.tell()
-	followPull(out, name)
+	last := followPull(out, name)
 	if err := s.Wait(); err != nil {
-		return errors.New(cmp.Or(strings.TrimSpace(problems.String()), err.Error()))
+		return errors.New(cmp.Or(last, err.Error()))
 	}
 	return nil
 }
 
-// followPull reads what "docker pull" says of each layer: "3a9b…: Download complete". What it never began to pull is no layer.
-func followPull(from io.Reader, name string) {
-	steps := map[string]int64{"Pulling fs layer": 0, "Waiting": 0, "Verifying Checksum": 1, "Download complete": 1, "Pull complete": 2}
-	layers := map[string]int64{}
-	last := int64(-1)
-	for lines := bufio.NewScanner(from); lines.Scan(); {
-		layer, what, _ := strings.Cut(lines.Text(), ": ")
-		step, ok := steps[what]
-		if _, known := layers[layer]; !ok || !known && step > 0 {
+var (
+	terminalCode = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
+	layerStep    = regexp.MustCompile(`^([0-9a-f]{12}): (.*?)(?: +\[.*\] +([0-9.]+)([kMG]?)B/([0-9.]+)([kMG]?)B)?$`)
+)
+
+// followPull reads what "docker pull" says of each layer: "3a9b…: Downloading [==>   ]  1.049MB/4.19MB". It returns the last
+// line that is about something else.
+func followPull(from io.Reader, name string) (last string) {
+	type layer struct {
+		has, all float64
+		done     bool
+	}
+	layers := map[string]layer{}
+	told := int64(-1)
+	lines := bufio.NewScanner(from)
+	lines.Split(func(data []byte, atEnd bool) (int, []byte, error) {
+		if end := bytes.IndexAny(data, "\r\n"); end >= 0 {
+			return end + 1, data[:end], nil
+		}
+		if atEnd && len(data) > 0 {
+			return len(data), data, nil
+		}
+		return 0, nil, nil
+	})
+	for lines.Scan() {
+		line := strings.TrimSpace(terminalCode.ReplaceAllString(lines.Text(), ""))
+		step := layerStep.FindStringSubmatch(line)
+		if step == nil {
+			last = cmp.Or(line, last)
 			continue
 		}
-		layers[layer] = step
-		var done int64
-		for _, step := range layers {
-			done += step
+		its := layers[step[1]]
+		switch what := step[2]; {
+		case what == "Downloading" && step[5] != "":
+			its = layer{has: inBytes(step[3], step[4]), all: inBytes(step[5], step[6])}
+		case what != "Pulling fs layer" && what != "Waiting" && what != "Downloading" && what != "Retrying":
+			its.has, its.done = its.all, true
 		}
-		if percent := done * 100 / int64(2*len(layers)); percent > last {
-			notice{Event: "pulling", Code: name, Percent: &percent}.tell()
-			last = percent
+		layers[step[1]] = its
+		var has, all, known, waiting float64
+		for _, its := range layers {
+			switch {
+			case its.all > 0:
+				has, all, known = has+its.has, all+its.all, known+1
+			case !its.done:
+				waiting++
+			}
+		}
+		if known == 0 || !asJSON {
+			continue
+		}
+		// How long the others are is told when they begin. Until then they count like one of these.
+		if percent := int64(has * 100 / (all * (1 + waiting/known))); percent > told {
+			notice{Event: "pulling", Code: name, Percent: &percent}.send()
+			told = percent
 		}
 	}
+	return last
+}
+
+func inBytes(number, unit string) float64 {
+	n, _ := strconv.ParseFloat(number, 64)
+	return n * map[string]float64{"": 1, "k": 1e3, "M": 1e6, "G": 1e9}[unit]
 }
 
 // joinOutputs takes away the 8 bytes before each piece: which output it is from, and how long it is.

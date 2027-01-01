@@ -35,16 +35,6 @@ remove)
   ;;
 esac
 
-fetch() { # URL, file
-  size=$(curl -fsSLI --retry 3 "$1" | tr -d '\r' | awk 'tolower($1) == "content-length:" {n = $2} END {print n + 0}')
-  curl -fsSL --retry 3 -o "$2" "$1" &
-  while kill -0 $! 2>/dev/null; do
-    [ "$size" = 0 ] || [ ! -e "$2" ] || echo "dlstatus:k3s:$(($(stat -c %s "$2") * 100 / size))"
-    sleep 1
-  done
-  wait $!
-}
-
 mkdir -p /etc/rancher/k3s/config.yaml.d
 (umask 077 && echo "$config" >/etc/rancher/k3s/config.yaml.d/vm.yaml)
 [ "$role" = agent ] || chmod 644 /etc/rancher/k3s/config.yaml.d/vm.yaml
@@ -58,7 +48,7 @@ if ! [ -x $bin ]; then
     from=https://github.com/k3s-io/k3s/releases/download/${version##*/}
     echo "Downloading $from/k3s"
     sum=$(curl -fsSL --retry 3 "$from/sha256sum-amd64.txt" | awk '$2 == "k3s" {print $1}')
-    fetch "$from/k3s" $bin.part
+    fetch k3s "$from/k3s" $bin.part
     echo "$sum  $bin.part" | sha256sum -c
   fi
   chmod 755 $bin.part
@@ -101,8 +91,4 @@ echo "Waiting for Kubernetes"
 tls=/var/lib/rancher/k3s/server/tls
 ask="curl -fs -o /dev/null --max-time 10 --cacert $tls/server-ca.crt --cert $tls/client-admin.crt --key $tls/client-admin.key"
 timeout "$patience" sh -c "until [ -s $tls/client-admin.key ] && $ask https://127.0.0.1:6443/readyz; do sleep 1; done"
-home=$(eval echo "~$2")
-if ! [ -e "$home/.kube/config" ]; then
-  install -d -o "$2" -g "$2" "$home/.kube"
-  ln -sf /etc/rancher/k3s/k3s.yaml "$home/.kube/config"
-fi
+link_kubeconfig "$2"

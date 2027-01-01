@@ -9,7 +9,7 @@ on:
       - go.sum
       - mise.toml
       - qemu.sha256
-      - setup.sh
+      - "**.sh"
       - icon_windows_amd64.syso
       - gui/**
       - Makefile

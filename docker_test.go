@@ -175,14 +175,23 @@ func TestOnlyWhatChangedIsReadAgain(t *testing.T) {
 
 func TestPullTellsHowFarItIs(t *testing.T) {
 	told := noticesOf(t, func() {
-		followPull(strings.NewReader("latest: Pulling from library/nginx\na: Already exists\nb: Pulling fs layer\nb: Download complete\nsettings: Download complete\n"+
-			"c: Pulling fs layer\nb: Pull complete\nc: Pull complete\nDigest: sha256:1\nStatus: Downloaded\n"), "nginx")
+		last := followPull(strings.NewReader("alpine: Pulling from library/nginx\r\n\r\n"+
+			"\x1b[1A\x1b[2K\raaaaaaaaaaaa: Already exists \r\x1b[1B\r\n"+
+			"\x1b[1A\x1b[2K\rbbbbbbbbbbbb: Pulling fs layer \r\x1b[1B\r\n\x1b[1A\x1b[2K\rcccccccccccc: Pulling fs layer \r\x1b[1B\r\n"+
+			"\x1b[1A\x1b[2K\rdddddddddddd: Pulling fs layer \r\x1b[1B\x1b[4A\x1b[2K\rdddddddddddd: Download complete \r\x1b[4B"+
+			"\x1b[2A\x1b[2K\rbbbbbbbbbbbb: Downloading [====>      ]  4.5MB/10MB\r\x1b[2B"+
+			"\x1b[1A\x1b[2K\rcccccccccccc: Downloading [>          ]  500kB/90MB\r\x1b[1B"+
+			"\x1b[2A\x1b[2K\rbbbbbbbbbbbb: Download complete \r\x1b[2B\x1b[1A\x1b[2K\rcccccccccccc: Downloading [=====>     ]  40MB/90MB\r\x1b[1B"+
+			"\x1b[1A\x1b[2K\rcccccccccccc: Pull complete \r\x1b[1BDigest: sha256:1\r\nError response from daemon: no room\r\n"), "nginx")
+		if last != "Error response from daemon: no room" {
+			t.Errorf("the last line is %q", last)
+		}
 	})
 	if strings.Count(told, `"code":"nginx"`) != 3 {
 		t.Errorf("not each one says what is downloaded: %s", told)
 	}
 	percents := regexp.MustCompile(`\d+`).FindAllString(told, -1)
-	if got := strings.Join(percents, " "); got != "0 50 100" {
+	if got := strings.Join(percents, " "); got != "22 50 100" {
 		t.Errorf("got %s: %s", got, told)
 	}
 }
