@@ -77,9 +77,16 @@ fi
 exec /bin/kubectl "$@"
 END
   chmod 755 $kubectl
-  $k3d cluster create vm --image "$(head -n 1 $images)" --servers 1 --agents $((nodes - 1)) --no-lb --api-port 127.0.0.1:6443 \
-    --subnet auto --k3s-arg '--disable=traefik,gateway-api-crd,metrics-server@server:0' --kubeconfig-update-default=false \
-    --volume $kubectl:/usr/local/bin/kubectl@server:0 --timeout "${patience}s"
+  create() {
+    $k3d cluster create vm --image "$(head -n 1 $images)" --servers 1 --agents $((nodes - 1)) --no-lb --api-port 127.0.0.1:6443 \
+      --subnet auto --k3s-arg '--disable=traefik,gateway-api-crd,metrics-server@server:0' --kubeconfig-update-default=false \
+      --volume $kubectl:/usr/local/bin/kubectl@server:0 --timeout "${patience}s"
+  }
+  until=$(($(date +%s) + patience))
+  create || {
+    [ "$(date +%s)" -lt $until ]
+    create
+  }
   rm $unfinished
 fi
 mkdir -p /etc/rancher/k3s
