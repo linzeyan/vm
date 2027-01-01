@@ -169,37 +169,49 @@ func (k *kubeAPI) ask(method, path string) (*http.Response, error) {
 	return nil, err
 }
 
-// forgetNode makes room for another machine of this name: k3s only takes a node back that still has its old password.
-func (k *kubeAPI) forgetNode(name string) error {
-	for _, path := range []string{"/api/v1/nodes/" + name, "/api/v1/namespaces/kube-system/secrets/" + name + ".node-password.k3s"} {
-		r, err := k.ask(http.MethodDelete, path)
-		if p, ok := errors.AsType[problem](err); ok && p.code == "missing" {
-			continue
-		}
-		if err != nil {
+// insist tries again for a while: when the computer is too busy, k3s ends and starts again.
+func insist(patience time.Duration, try func() error) error {
+	for begin := time.Now(); ; time.Sleep(time.Second) {
+		if err := try(); err == nil || time.Since(begin) > patience {
 			return err
 		}
-		r.Body.Close()
 	}
-	return nil
+}
+
+// forgetNode makes room for another machine of this name: k3s only takes a node back that still has its old password.
+func (k *kubeAPI) forgetNode(name string, patience time.Duration) error {
+	return insist(patience, func() error {
+		for _, path := range []string{"/api/v1/nodes/" + name, "/api/v1/namespaces/kube-system/secrets/" + name + ".node-password.k3s"} {
+			r, err := k.ask(http.MethodDelete, path)
+			if p, ok := errors.AsType[problem](err); ok && p.code == "missing" {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			r.Body.Close()
+		}
+		return nil
+	})
 }
 
 // waitForNode returns when the node can take pods.
 func (k *kubeAPI) waitForNode(name string, patience time.Duration) error {
-	for begin := time.Now(); ; time.Sleep(time.Second) {
-		var n kubeNode
+	return insist(patience, func() error {
 		r, err := k.get("/api/v1/nodes/"+name, nil)
-		if err == nil {
-			err = json.UnmarshalRead(r.Body, &n)
-			r.Body.Close()
+		if err != nil {
+			return err
 		}
-		if err == nil && n.tell().Ready {
-			return nil
+		defer r.Body.Close()
+		var n kubeNode
+		if err := json.UnmarshalRead(r.Body, &n); err != nil {
+			return err
 		}
-		if time.Since(begin) > patience {
-			return cmp.Or(err, errors.New("it is not ready"))
+		if !n.tell().Ready {
+			return errors.New("it is not ready")
 		}
-	}
+		return nil
+	})
 }
 
 func (k *kubeAPI) services() ([]service, error) {

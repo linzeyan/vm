@@ -84,7 +84,10 @@ if ! [ -e $installed ]; then
 fi
 if [ -d /run/systemd/system ]; then
   systemctl enable $service
-  timeout 600 systemctl restart $service || {
+  timeout 600 sh -c "systemctl restart $service || until systemctl -q is-active $service; do
+    [ \$(systemctl show -P NRestarts $service) -lt 3 ] || exit 1
+    sleep 1
+  done" || {
     journalctl -u $service -n 50 --no-pager
     exit 1
   }

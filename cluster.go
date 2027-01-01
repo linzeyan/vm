@@ -245,7 +245,7 @@ func startCluster(name string, members []*Machine) error {
 		if err := copyK3s(clients[at], clients[i]); err != nil {
 			return err
 		}
-		if err := api.forgetNode(m.Name); err != nil {
+		if err := api.forgetNode(m.Name, 10*time.Minute); err != nil {
 			return err
 		}
 		config := fmt.Sprintf(kubeOfAgent, server.lanAddress(), token, m.lanAddress(), cards[i])
@@ -353,7 +353,7 @@ func (m *Machine) removeNode() error {
 	if err != nil {
 		return err
 	}
-	return api.forgetNode(m.Name)
+	return api.forgetNode(m.Name, 2*time.Minute)
 }
 
 // leaveCluster deletes the machine if it was made for the cluster.

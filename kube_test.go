@@ -241,20 +241,25 @@ func TestNodeIsForgottenWithItsPassword(t *testing.T) {
 		"/api/v1/namespaces/kube-system/secrets/kube-2.node-password.k3s": http.StatusOK,
 	}
 	var asked []string
+	starting := true
 	k := fakeKube(t, func(w http.ResponseWriter, r *http.Request) {
 		asked = append(asked, r.Method+" "+r.URL.Path)
+		if starting {
+			starting = false
+			panic(http.ErrAbortHandler)
+		}
 		w.WriteHeader(status[r.URL.Path])
 		fmt.Fprint(w, `{"message":"why"}`)
 	})
-	if err := k.forgetNode("kube-2"); err != nil {
+	if err := k.forgetNode("kube-2", time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"DELETE /api/v1/nodes/kube-2", "DELETE /api/v1/namespaces/kube-system/secrets/kube-2.node-password.k3s"}
+	want := []string{"DELETE /api/v1/nodes/kube-2", "DELETE /api/v1/nodes/kube-2", "DELETE /api/v1/namespaces/kube-system/secrets/kube-2.node-password.k3s"}
 	if !slices.Equal(asked, want) {
 		t.Errorf("asked for %q", asked)
 	}
 	status["/api/v1/nodes/kube-2"] = http.StatusForbidden
-	if err := k.forgetNode("kube-2"); err == nil || err.Error() != "why" {
+	if err := k.forgetNode("kube-2", 0); err == nil || err.Error() != "why" {
 		t.Errorf("got %v", err)
 	}
 }
