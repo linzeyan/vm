@@ -497,6 +497,8 @@ impl Tail {
 pub struct Feed<T> {
     pub seen: Arc<Mutex<T>>,
     pub since: Instant,
+    /// When it said something last.
+    pub told: Arc<Mutex<Instant>>,
     /// With why, if vm.exe could not do it.
     ended: Arc<OnceLock<Option<Notice>>>,
     /// It ends with this.
@@ -510,6 +512,10 @@ impl<T> Feed<T> {
 
     pub fn failure(&self) -> Option<&Notice> {
         self.ended.get()?.as_ref()
+    }
+
+    pub fn quiet(&self) -> Duration {
+        self.told.lock().expect("no thread panics").elapsed()
     }
 }
 
@@ -993,7 +999,8 @@ impl Host {
         let mut command = self.command(&args);
         let child = spawn(command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()));
         let (seen, ended) = (Arc::new(Mutex::new(T::default())), Arc::new(OnceLock::new()));
-        let mut feed = Feed { seen: seen.clone(), since: Instant::now(), ended: ended.clone(), _input: None };
+        let (since, told) = (Instant::now(), Arc::new(Mutex::new(Instant::now())));
+        let mut feed = Feed { seen: seen.clone(), since, told: told.clone(), ended: ended.clone(), _input: None };
         let mut child = match child {
             Ok(child) => child,
             Err(why) => {
@@ -1010,6 +1017,7 @@ impl Host {
                 && from.take(longest).read_until(b'\n', &mut line).is_ok_and(|length| length > 0)
             {
                 take(&mut seen.lock().expect("no thread panics"), &line);
+                *told.lock().expect("no thread panics") = Instant::now();
                 line.clear();
                 wake.after(Duration::from_millis(100));
             }

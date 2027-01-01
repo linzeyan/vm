@@ -613,6 +613,11 @@ impl App {
         }
         if done.is_ok() {
             self.switched(&machine, &job.all);
+            match machine.split_once(NEW) {
+                Some((_, "docker")) => self.docker = None,
+                Some((_, "kubernetes")) => self.kube = None,
+                _ => {}
+            }
         }
         let failure = match done {
             Ok(()) => job.warning.map(|text| Failure { text, ..Failure::default() }),

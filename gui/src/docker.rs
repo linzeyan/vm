@@ -605,7 +605,7 @@ impl App {
                 (Power::On, None) => {
                     invite(ui, "正在讀取…", "", "");
                 }
-                (Power::On, Some(_)) if self.docker.as_ref().is_some_and(|(_, feed)| feed.since.elapsed() < STARTS) => {
+                (Power::On, Some(_)) if self.docker.as_ref().is_some_and(|(_, feed)| feed.quiet() < STARTS) => {
                     invite(ui, "正在等 Docker 啟動…", "", "");
                 }
                 (Power::On, Some(_)) => {

@@ -1693,10 +1693,12 @@ fn what_docker_lacks_is_told_and_can_be_done() {
         .replace("\"ports\"", "\"load\":1,\"heldMB\":9,\"ports\"")]);
     until(&mut window, docker_is_seen);
     window.get_by_label("正在等 Docker 啟動…");
-    window.state_mut().docker.as_mut().unwrap().1.since -= Duration::from_secs(60);
+    *window.state_mut().docker.as_mut().unwrap().1.told.lock().unwrap() -= Duration::from_secs(60);
     window.run_steps(2);
     click(&mut window, "重新啟動 Docker");
     idle(&mut window);
+    until(&mut window, docker_is_seen);
+    window.get_by_label("正在等 Docker 啟動…");
     assert_eq!(fake.asked(), ["start build", "run build sudo systemctl restart docker.socket docker.service"]);
 }
 
@@ -2216,6 +2218,21 @@ fn a_kubernetes_that_does_not_answer_yet_is_waited_for() {
     fake.kube(KUBE);
     until(&mut window, |app| app.kube().is_some_and(|kube| kube.on));
     window.get_by_label("api");
+
+    let hours = Duration::from_secs(7200);
+    let feed = &mut window.state_mut().kube.as_mut().unwrap().1;
+    feed.since -= hours;
+    *feed.told.lock().unwrap() -= hours;
+    fake.kube(NO_KUBE);
+    until(&mut window, |app| app.kube().is_some_and(|kube| !kube.on));
+    window.get_by_label("正在等 Kubernetes 啟動…");
+
+    *window.state_mut().kube.as_mut().unwrap().1.told.lock().unwrap() -= hours;
+    window.run_steps(2);
+    click(&mut window, "重新啟動 Kubernetes");
+    idle(&mut window);
+    until(&mut window, kube_is_seen);
+    window.get_by_label("正在等 Kubernetes 啟動…");
 }
 
 #[test]

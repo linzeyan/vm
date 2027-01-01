@@ -210,9 +210,7 @@ impl App {
                     invite(ui, &format!("{} 暫停中", server.name), about, "");
                 }
                 (Power::On, None) => drop(invite(ui, "正在讀取…", "", "")),
-                (Power::On, Some(_))
-                    if self.kube.as_ref().is_some_and(|(_, feed)| feed.since.elapsed() < STARTS * 3) =>
-                {
+                (Power::On, Some(_)) if self.kube.as_ref().is_some_and(|(_, feed)| feed.quiet() < STARTS * 6) => {
                     invite(ui, "正在等 Kubernetes 啟動…", "", "");
                 }
                 (Power::On, Some(_)) => {
