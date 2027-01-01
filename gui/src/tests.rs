@@ -1769,7 +1769,7 @@ fn kubernetes_is_switched_on_with_one_click() {
     let fake = Fake::new();
     fake.put(
         "do",
-        "echo '{\"event\":\"downloading\",\"code\":\"k3s\",\"percent\":37}' >&2; until [ -e go ]; do sleep 0.02; done",
+        "echo '{\"event\":\"downloading\",\"code\":\"kubernetes\",\"percent\":37}' >&2; until [ -e go ]; do sleep 0.02; done",
     );
     fake.machines(&[RUNNING]);
     let mut window = fake.open();

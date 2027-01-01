@@ -551,7 +551,7 @@ impl Notice {
             ("downloading", "qemu") => "正在下載 QEMU…".into(),
             ("downloading", "vm") => "正在下載新版…".into(),
             ("downloading", "docker") => "正在下載 Docker…".into(),
-            ("downloading", "k3s") => "正在下載 Kubernetes…".into(),
+            ("downloading", "kubernetes") => "正在下載 Kubernetes…".into(),
             ("downloading", system) => format!("正在下載 {}…", system_name(system)),
             ("starting", _) => "正在開機…".into(),
             ("hangs", _) => "開機卡住了，正在重新開機…".into(),
