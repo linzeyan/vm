@@ -29,6 +29,13 @@ if [ -d /run/systemd/system ]; then
   mkdir -p /etc/systemd/network
   printf '[Match]\nProperty=VM_LAN=1\n\n[Link]\nUnmanaged=yes\n' >/etc/systemd/network/00-vm.network
   ! systemctl -q is-active systemd-networkd || systemctl --no-block reload systemd-networkd
+  mkdir -p /etc/systemd/system/sshd.service.d
+  cat >/etc/systemd/system/sshd.service.d/vm.conf <<'END'
+[Unit]
+ConditionPathExists=|/etc/systemd/system/multi-user.target.wants/sshd.service
+ConditionPathExists=|/etc/systemd/system/multi-user.target.wants/ssh.service
+ConditionPathExists=|/etc/systemd/system/sockets.target.wants/ssh.socket
+END
   [ ! -e /sys/fs/selinux/enforce ] || restorecon $program.part
   cat >/etc/systemd/system/vm-login.service <<END
 [Unit]
