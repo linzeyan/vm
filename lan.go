@@ -20,6 +20,9 @@ import (
 // lanSocket is where QEMU has the cable of the second network card, for a machine with a Node.
 const lanSocket = "lan.sock"
 
+// lanSlot is the PCI slot of that card.
+const lanSlot = "10"
+
 func lanLock() string { return filepath.Join(dataDir(), "lan.lock") }
 
 func (m *Machine) lanAddress() string { return interop.LANAddress + strconv.Itoa(m.Node) }
@@ -34,7 +37,7 @@ func (m *Machine) plugIn() error {
 	if _, err := m.qmp("netdev_add", cable); err != nil {
 		return err
 	}
-	_, err := m.qmp("device_add", map[string]any{"driver": "virtio-net-pci", "id": "lan-card", "netdev": "lan", "mac": m.lanCard(), "host_mtu": lanMTU})
+	_, err := m.qmp("device_add", map[string]any{"driver": "virtio-net-pci", "id": "lan-card", "netdev": "lan", "mac": m.lanCard(), "host_mtu": lanMTU, "addr": lanSlot})
 	return err
 }
 

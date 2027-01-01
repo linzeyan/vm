@@ -45,7 +45,7 @@ func (m *Machine) launch(qemu string) error {
 	if m.Node != 0 {
 		cmd.Args = append(cmd.Args,
 			"-netdev", "stream,id=lan,server=on,addr.type=unix,addr.path="+lanSocket,
-			"-device", fmt.Sprintf("virtio-net-pci,id=lan-card,netdev=lan,mac=%s,host_mtu=%d", m.lanCard(), lanMTU))
+			"-device", fmt.Sprintf("virtio-net-pci,id=lan-card,netdev=lan,mac=%s,host_mtu=%d,addr=%s", m.lanCard(), lanMTU, lanSlot))
 	}
 	cmd.Dir = m.path("")
 	os.Remove(m.path(readyFile))
