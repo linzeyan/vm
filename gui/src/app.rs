@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, Layout, Panel, RichText, Theme, Ui, vec2};
 
-use crate::docker::{BUILDS, KUBERNETES, Show, Sort, ToRun};
+use crate::docker::{BUILDS, KUBERNETES, NEW, Show, Sort, ToRun};
 use crate::host::{
     self, About, Cluster, Computer, Container, Docker, Feed, Host, ITSELF, Inside, Kube, Machine, Message, New, Notice,
-    Pod, Power, SYSTEMS, Size, Tail, Work, system_name,
+    Order, Pod, Power, SYSTEMS, Size, Tail, Through, Work, system_name,
 };
 use crate::kube::{self, Part, Place};
 use crate::look::{self, GAP, Kind, button, button_with, choice, dim, entry, icon, icon_button, look};
@@ -145,14 +145,14 @@ pub enum Pick {
     Yaml(String),
     /// Where to put what a command in this job writes, and how that is to be called.
     Save {
-        job: String,
+        machine: String,
         name: String,
         what: String,
         args: Vec<String>,
     },
     /// A file for this folder of a container.
     FileFor {
-        job: String,
+        machine: String,
         container: String,
         folder: String,
     },
@@ -381,8 +381,10 @@ impl App {
                 Pick::QemuFolder | Pick::QemuZip => self.start(ITSELF, Work::Qemu(path)),
                 Pick::Image(machine) => self.bring_image(&machine, path.into()),
                 Pick::Yaml(machine) => self.apply(&machine, path.into()),
-                Pick::Save { job, what, args, .. } => self.save(&job, what, args, path.into()),
-                Pick::FileFor { job, container, folder } => self.bring_file(&job, &container, &folder, path.into()),
+                Pick::Save { machine, what, args, .. } => self.save(&machine, what, args, path.into()),
+                Pick::FileFor { machine, container, folder } => {
+                    self.bring_file(&machine, &container, &folder, path.into());
+                }
             }
         }
     }
@@ -452,6 +454,10 @@ impl App {
         let on = |its: &&Machine| its.docker && its.power == Power::On && !self.goes_off(its);
         let machine = self.docker_machine().filter(on);
         let machine = machine.map(|its| its.name.clone());
+        // Another one that comes on does not take the place of what the user looks at.
+        if machine.is_some() && Shelf::ALL.into_iter().any(|shelf| self.is_open(shelf)) {
+            self.docker_of.clone_from(&machine);
+        }
         let same = self.docker.as_ref().map(|(name, _)| name) == machine.as_ref();
         if !same || self.docker.as_ref().is_some_and(|(_, feed)| over(feed)) {
             self.docker = machine.clone().map(|name| (name.clone(), self.host.watch_docker(&name)));
@@ -517,7 +523,10 @@ impl App {
         let shown = matches!(self.page, Page::Kube(_) | Page::Pod(..));
         let place = self.place().filter(|_| shown);
         let on = |its: &&Machine| its.power == Power::On && !self.goes_off(its);
-        let server = place.and_then(|place| self.server(&place).filter(on).map(|its| its.name.clone()));
+        let server = place.as_ref().and_then(|place| self.server(place).filter(on).map(|its| its.name.clone()));
+        if server.is_some() {
+            self.kube_of = place;
+        }
         let same = self.kube.as_ref().map(|(name, _)| name) == server.as_ref();
         if !same || self.kube.as_ref().is_some_and(|(_, feed)| over(feed)) {
             self.kube = server.clone().map(|name| (name.clone(), self.host.watch_kube(&name)));
@@ -537,12 +546,13 @@ impl App {
         };
         let known_as = |its: &Pod| format!("{}/{}", its.space, its.name);
         let of_log = pod.filter(|_| self.view == View::Log);
-        let again = self.pod_log.as_ref().is_some_and(|(_, feed)| over(feed) && feed.failure().is_none());
+        let runs = of_log.is_some_and(|its| its.state == "Running");
+        let again = runs && self.pod_log.as_ref().is_some_and(|(_, feed)| over(feed) && feed.failure().is_none());
         if again || self.pod_log.as_ref().map(|(name, _)| name) != of_log.map(known_as).as_ref() {
             self.pod_log = of_log.map(|its| (known_as(its), self.host.follow_pod(&server, its)));
         }
         let of_about = pod.filter(|_| self.view != View::Log);
-        let state = of_about.map(|its| format!("{} {} {}", known_as(its), its.state, its.restarts));
+        let state = of_about.map(|its| format!("{} {} {} {}", known_as(its), its.state, its.ready, its.restarts));
         if self.pod_about.as_ref().map(|(state, _)| state) != state.as_ref() {
             let ask = |its: &Pod| {
                 let command = ["kubectl", "describe", "pod", &its.name, "--namespace", &its.space];
@@ -626,6 +636,18 @@ impl App {
 
     pub fn start(&mut self, machine: &str, work: Work) {
         self.start_all(machine, vec![work]);
+    }
+
+    /// A name for a job that is done next to all others in a machine, also to those about the same thing.
+    pub fn new_job(&self, machine: &str, what: &str) -> String {
+        let names = (1..).map(|number| format!("{machine}/{NEW}{what} {number}"));
+        names.into_iter().find(|job| !self.jobs.contains_key(job)).unwrap_or_default()
+    }
+
+    /// Whether a file is being written that only this program gives its name when it is complete.
+    pub fn is_saving(&self) -> bool {
+        let saves = |work: &Work| matches!(work, Work::Order(Order { file: Some(Through::To(_)), .. }));
+        self.jobs.values().flat_map(|job| &job.all).any(saves)
     }
 
     pub fn start_all(&mut self, machine: &str, mut all: Vec<Work>) {
@@ -871,6 +893,15 @@ impl App {
         }
     }
 
+    fn is_open(&self, shelf: Shelf) -> bool {
+        match &self.page {
+            Page::Docker(open) => *open == shelf,
+            Page::Container(_) | Page::Project(_) | Page::Run => shelf == Shelf::Containers,
+            Page::Build(..) => shelf == Shelf::Builds,
+            _ => false,
+        }
+    }
+
     fn shelves(&mut self, ui: &mut Ui) {
         let Some((shown, has_docker)) = self.docker_machine().map(|its| (its.name.clone(), its.docker)) else { return };
         let can_be_shown = self.machines.iter().flatten().filter(|its| its.docker || its.name == shown);
@@ -901,12 +932,7 @@ impl App {
             if !has_docker && shelf != Shelf::Containers {
                 break;
             }
-            let open = match &self.page {
-                Page::Docker(open) => *open == shelf,
-                Page::Container(_) | Page::Project(_) | Page::Run => shelf == Shelf::Containers,
-                Page::Build(..) => shelf == Shelf::Builds,
-                _ => false,
-            };
+            let open = self.is_open(shelf);
             let count = docker.as_ref().and_then(|docker| shelf.count(docker));
             if look::shelf(ui, shelf.icon(), shelf.name(), count, open).clicked() {
                 self.search.clear();
@@ -1016,7 +1042,7 @@ impl App {
         egui::Popup::menu(&more).show(|ui| {
             ui.set_min_width(180.0);
             ui.spacing_mut().item_spacing.y = 2.0;
-            ui.add_enabled_ui(on, |ui| {
+            ui.add_enabled_ui(on && !busy, |ui| {
                 if button_with(ui, Kind::Quiet, icon::POWER, "強制關機…").clicked() {
                     self.question = Some(Question::Cut(name.clone()));
                     ui.close();

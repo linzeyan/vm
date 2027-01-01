@@ -119,7 +119,13 @@ pub fn read_port(text: &str) -> Option<(u16, u16)> {
 pub fn name_problem(name: &str) -> Option<&'static str> {
     let inside = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
     let right = name.len() <= 32 && name.chars().all(inside) && !name.starts_with('-') && !name.ends_with('-');
-    (!right).then_some("只能用小寫英文、數字和「-」，最多 32 個字，頭尾不能是「-」。")
+    if !right {
+        return Some("只能用小寫英文、數字和「-」，最多 32 個字，頭尾不能是「-」。");
+    }
+    let numbered = ["com", "lpt"].iter().filter_map(|device| name.strip_prefix(device));
+    let reserved = ["con", "prn", "aux", "nul"].contains(&name)
+        || numbered.into_iter().any(|rest| matches!(rest.as_bytes(), [b'0'..=b'9']));
+    reserved.then_some("Windows 把這個名稱留給自己用，請換一個。")
 }
 
 pub fn user_problem(name: &str) -> Option<&'static str> {
@@ -134,7 +140,6 @@ pub fn problem(ui: &mut Ui, text: &str) {
     ui.add(Label::new(RichText::new(text).color(color).size(12.5)).wrap());
 }
 
-/// `none` is what to say instead of no lines.
 /// What programs wrote is on it.
 pub fn paper(ui: &Ui) -> egui::Frame {
     let colors = look(ui);
@@ -142,7 +147,20 @@ pub fn paper(ui: &Ui) -> egui::Frame {
     egui::Frame::new().fill(colors.card).stroke(edge).corner_radius(10).inner_margin(12)
 }
 
+/// `none` is what to say instead of no lines.
 pub fn log_text<'a>(ui: &mut Ui, id: impl std::hash::Hash, none: &str, count: usize, line: impl Fn(usize) -> &'a str) {
+    text_lines(ui, id, none, true, count, line);
+}
+
+/// `end` is whether to begin there, and to stay there when there is more.
+pub fn text_lines<'a>(
+    ui: &mut Ui,
+    id: impl std::hash::Hash,
+    none: &str,
+    end: bool,
+    count: usize,
+    line: impl Fn(usize) -> &'a str,
+) {
     paper(ui).show(ui, |ui| {
         ui.set_min_size(ui.available_size());
         if count == 0 {
@@ -151,7 +169,7 @@ pub fn log_text<'a>(ui: &mut Ui, id: impl std::hash::Hash, none: &str, count: us
         }
         ui.spacing_mut().item_spacing.y = 0.0;
         let height = ui.text_style_height(&egui::TextStyle::Monospace) + 2.0;
-        let area = egui::ScrollArea::both().id_salt(id).auto_shrink(false).stick_to_bottom(true);
+        let area = egui::ScrollArea::both().id_salt(id).auto_shrink(false).stick_to_bottom(end);
         area.show_rows(ui, height, count, |ui, shown| {
             for number in shown {
                 let text = RichText::new(line(number)).monospace().line_height(Some(height));

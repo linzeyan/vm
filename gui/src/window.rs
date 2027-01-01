@@ -49,8 +49,10 @@ struct Program {
     chosen: Sender<(Pick, PathBuf)>,
     tray: Tray,
     view: Option<View>,
-    /// Whether the user closed the window, and the program stays.
+    /// Whether the window goes, now that nobody draws it.
     closed: bool,
+    /// Whether the program ends, as soon as the files that it saves are complete.
+    quits: bool,
 }
 
 struct View {
@@ -84,7 +86,7 @@ pub fn run() {
     let settings = host::settings_file(std::env::var_os("XDG_CONFIG_HOME"), home);
     let host = Host { program, settings, to, wake: wake.clone() };
     let app = App::new(host, from, Box::new(|_| {}), picked);
-    let mut program = Program { proxy, wake, app, chosen, tray, view: None, closed: false };
+    let mut program = Program { proxy, wake, app, chosen, tray, view: None, closed: false, quits: false };
     event_loop.run_app(&mut program).expect("the window can be used");
 }
 
@@ -92,14 +94,18 @@ impl Program {
     fn open(&mut self, event_loop: &ActiveEventLoop) {
         let mut view = View::new(event_loop, &self.proxy, &self.wake);
         self.app.pick = picker(view.window.clone(), self.chosen.clone(), self.wake.clone());
-        view.draw(event_loop, &mut self.app);
+        view.draw(&mut self.app);
         view.window.set_visible(true);
         self.view = Some(view);
     }
 
+    fn quit(&mut self) {
+        (self.closed, self.quits) = (true, true);
+    }
+
     /// Opens the window if it is closed, and puts it in front of the others.
     fn show(&mut self, event_loop: &ActiveEventLoop) {
-        self.closed = false;
+        (self.closed, self.quits) = (false, false);
         if self.view.is_none() {
             // vm.exe may have brought a new version of this program in the meantime.
             self.app.host.learn_about();
@@ -123,7 +129,7 @@ impl ApplicationHandler<Event> for Program {
         match event {
             Event::Look => {}
             Event::Chosen(Choice::Open) => self.show(event_loop),
-            Event::Chosen(Choice::Quit) => event_loop.exit(),
+            Event::Chosen(Choice::Quit) => self.quit(),
             Event::Chosen(Choice::Do(machine, work)) => {
                 self.app.start_from_menu(machine, work);
                 self.wake.after(Duration::ZERO);
@@ -153,8 +159,17 @@ impl ApplicationHandler<Event> for Program {
                 _ => self.app.hear(),
             }
         }
+        if self.quits {
+            self.tray.follow(None, None);
+            if !self.app.is_saving() {
+                event_loop.exit();
+            }
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        let unseen = self.view.as_ref().is_none_or(|view| view.window.is_minimized() == Some(true));
         if let Some(machine) = self.app.failed_from_menu.take()
-            && self.view.is_none()
+            && unseen
         {
             self.app.page = Page::Machine(machine, Tab::Overview);
             self.show(event_loop);
@@ -164,13 +179,17 @@ impl ApplicationHandler<Event> for Program {
         event_loop.set_control_flow(self.wake.next().map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, window: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, _: &ActiveEventLoop, window: WindowId, event: WindowEvent) {
         // Windows also tells about one that was closed.
         let Some(view) = self.view.as_mut().filter(|view| view.window.id() == window) else { return };
         match event {
             WindowEvent::CloseRequested if self.app.stays => self.closed = true,
-            WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::RedrawRequested => view.draw(event_loop, &mut self.app),
+            WindowEvent::CloseRequested => self.quit(),
+            WindowEvent::RedrawRequested => {
+                if view.draw(&mut self.app) {
+                    self.quit();
+                }
+            }
             event => {
                 if view.input.on_window_event(&view.window, &event).repaint {
                     view.window.request_redraw();
@@ -259,16 +278,17 @@ impl View {
         Self { window, surface, input, renderer, drawn: None }
     }
 
-    fn draw(&mut self, event_loop: &ActiveEventLoop, app: &mut App) {
+    /// Returns whether the program is to end.
+    fn draw(&mut self, app: &mut App) -> bool {
         let size = self.window.inner_size();
-        let (Some(width), Some(height)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
+        let (Some(width), Some(height)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
+            return false;
+        };
         let egui = self.input.egui_ctx().clone();
         let out = egui.run_ui(self.input.take_egui_input(&self.window), |ui| app.ui(ui));
         self.input.handle_platform_output(&self.window, out.platform_output);
         let commands = out.viewport_output.values().flat_map(|out| &out.commands);
-        if commands.into_iter().any(|command| *command == ViewportCommand::Close) {
-            event_loop.exit();
-        }
+        let ends = commands.into_iter().any(|command| *command == ViewportCommand::Close);
         self.surface.resize(width, height).expect("the window can be drawn");
         let mut buffer = self.surface.buffer_mut().expect("the window can be drawn");
         // The buffer still has the last picture, which Windows may have lost.
@@ -283,5 +303,6 @@ impl View {
         }
         self.window.pre_present_notify();
         buffer.present().expect("the window can be drawn");
+        ends
     }
 }

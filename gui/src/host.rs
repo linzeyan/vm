@@ -1009,7 +1009,7 @@ impl Host {
             let mut said = String::new();
             let _ = child.stderr.take().map(|mut from| from.read_to_string(&mut said));
             let _ = child.wait();
-            let _ = ended.set(said.lines().map(Notice::read).find(Notice::failed));
+            let _ = ended.set(said.lines().filter(|line| !is_aside(line)).map(Notice::read).find(Notice::failed));
             wake.after(Duration::ZERO);
         });
         feed
@@ -1039,8 +1039,8 @@ impl Host {
         let child = spawn(command.stdin(from).stdout(to).stderr(Stdio::piped()));
         let mut child = child.map_err(|why| Notice::error(format!("無法執行 {}：{why}", self.program.display())))?;
         let mut failure = None;
-        for line in child.stderr.take().into_iter().flat_map(|from| BufReader::new(from).lines()).map_while(Result::ok)
-        {
+        let lines = child.stderr.take().into_iter().flat_map(|from| BufReader::new(from).lines());
+        for line in lines.map_while(Result::ok).filter(|line| !is_aside(line)) {
             match Notice::read(&line) {
                 notice if notice.failed() => {
                     // Other programs than vm.exe explain what failed in their first line, not in the last.
@@ -1057,6 +1057,14 @@ impl Host {
             _ => Err(failure.unwrap_or_else(|| Notice::error("vm.exe 沒有做完。"))),
         }
     }
+}
+
+/// Whether docker or kubectl only says it besides, before what went wrong: a warning, or a line of a log like
+/// "E0101 08:15:36.141576    2953 memcache.go:265] ...".
+fn is_aside(line: &str) -> bool {
+    let warns = ["Warning:", "WARNING:"].iter().any(|word| line.starts_with(word));
+    let logs = matches!(line.as_bytes(), [b'I' | b'W' | b'E', day @ .., ] if day.len() > 4 && day[..4].iter().all(u8::is_ascii_digit) && day[4] == b' ');
+    warns || logs
 }
 
 fn part(path: &Path) -> PathBuf {

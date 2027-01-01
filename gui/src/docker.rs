@@ -20,7 +20,7 @@ use crate::look::{
     self, GAP, Kind, ROUND, Words, area, button, button_with, card, choice, dim, field, focus, graph, icon,
     icon_button, icon_in, line, look, page, row, switch, tall_row, tile_of, title, words,
 };
-use crate::pages::{GRAPH, NO_LOG, figure, gigabytes, heading, log_text, points, problem, read_port};
+use crate::pages::{GRAPH, NO_LOG, figure, gigabytes, heading, log_text, points, problem, read_port, text_lines};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Show {
@@ -133,7 +133,7 @@ pub fn file_name(path: &Path) -> String {
 fn for_windows(name: &str, end: &str) -> String {
     let allowed = |c: char| if c.is_control() || "<>:\"/\\|?*".contains(c) { '-' } else { c };
     let name: String = name.chars().map(allowed).collect();
-    format!("{}{end}", name.trim_matches(['.', ' ']))
+    format!("{}{end}", name.trim_start().trim_end_matches(['.', ' ']))
 }
 
 /// "nginx" of "docker.io/library/nginx:alpine".
@@ -618,7 +618,7 @@ impl App {
         all: &[&str],
         rest: Option<Work>,
     ) {
-        let job = format!("{machine}/{NEW}{}", command[0]);
+        let job = self.new_job(machine, command[0]);
         let work =
             for_all("刪除", "正在刪除…", &[&["docker"], command].concat(), all).into_iter().chain(rest).collect();
         self.question = Some(Question::Sure { heading, text, yes: "刪除", job, work });
@@ -756,13 +756,13 @@ impl App {
                 let heading = format!("要刪除這 {} 個容器嗎？", its.len());
                 app.delete_all(machine, heading, text, &["container", "rm", "--force"], ids, None);
             }
-            let job = format!("{machine}/{NEW}container");
             for (text, begin, what, its) in [("停止", "正在停止", "stop", runs), ("啟動", "正在啟動", "start", stopped)]
             {
-                ui.add_enabled_ui(!its.is_empty() && !app.jobs.contains_key(&job), |ui| {
+                ui.add_enabled_ui(!its.is_empty(), |ui| {
                     if button(ui, Kind::Plain, text).clicked() {
                         let ids: Vec<_> = its.iter().map(|its| its.id.as_str()).collect();
                         let begin = format!("{begin} {} 個容器…", ids.len());
+                        let job = app.new_job(machine, "container");
                         app.start_all(&job, for_all("容器", &begin, &["docker", what], &ids));
                         app.chosen = None;
                     }
@@ -1301,8 +1301,8 @@ impl App {
                         self.inside = None;
                     }
                     if button(ui, Kind::Plain, "放進檔案…").clicked() {
-                        let job = format!("{}/{NEW}{}", machine.name, its.name);
-                        (self.pick)(Pick::FileFor { job, container: its.id.clone(), folder: path.clone() });
+                        let (machine, container) = (machine.name.clone(), its.id.clone());
+                        (self.pick)(Pick::FileFor { machine, container, folder: path.clone() });
                     }
                 }
                 Some(Inside::File { .. }) if button_with(ui, Kind::Plain, icon::SAVE, "存到電腦…").clicked() => {
@@ -1329,7 +1329,9 @@ impl App {
                 if *cut {
                     dim(ui, "檔案太大，只顯示最前面的 1 MB。");
                 }
-                log_text(ui, ("file", &path), "這個檔案是空的。", lines.len(), |number| &lines[number]);
+                text_lines(ui, ("file", &path), "這個檔案是空的。", false, lines.len(), |number| {
+                    &lines[number]
+                });
             }
         }
     }
@@ -1391,34 +1393,37 @@ impl App {
     /// Asks where to put something of a container. A folder becomes a tar file, which keeps all of it.
     fn pick_place(&mut self, machine: &Machine, its: &Container, path: &str, folder: bool) {
         let what = path.rsplit('/').next().unwrap_or_default().to_string();
-        let from = quote(&format!("{}:{path}", its.id));
+        let copy = format!("docker cp --follow-link {} -", quote(&format!("{}:{path}", its.id)));
         let (name, command) = match folder {
-            true => (for_windows(&what, ".tar"), format!("docker cp {from} -")),
-            false => (for_windows(&what, ""), format!("docker cp --follow-link {from} - | tar -xOf -")),
+            true => (for_windows(&what, ".tar"), copy),
+            false => (for_windows(&what, ""), format!("{copy} | tar -xOf -")),
         };
         let args = ["sh".into(), "-c".into(), command].into();
-        (self.pick)(Pick::Save { job: format!("{}/{NEW}{what}", machine.name), name, what, args });
+        (self.pick)(Pick::Save { machine: machine.name.clone(), name, what, args });
     }
 
-    pub fn save(&mut self, job: &str, what: String, args: Vec<String>, to: PathBuf) {
+    pub fn save(&mut self, machine: &str, what: String, args: Vec<String>, to: PathBuf) {
         let args: Vec<_> = args.iter().map(String::as_str).collect();
-        self.start(job, order_with(&what, &format!("正在存成 {}…", file_name(&to)), &args, Some(Through::To(to))));
+        let job = self.new_job(machine, &what);
+        self.start(&job, order_with(&what, &format!("正在存成 {}…", file_name(&to)), &args, Some(Through::To(to))));
     }
 
-    pub fn bring_file(&mut self, job: &str, container: &str, folder: &str, from: PathBuf) {
+    pub fn bring_file(&mut self, machine: &str, container: &str, folder: &str, from: PathBuf) {
         let name = file_name(&from);
         let (file, to) = (quote(&name), quote(&format!("{container}:{}/", folder.trim_end_matches('/'))));
         let command = format!(
-            "t=$(mktemp -d) && cat >\"$t\"/{file} && docker cp \"$t\"/{file} {to}; code=$?; rm -r \"$t\"; exit $code"
+            "t=$(mktemp -d -p /var/tmp) && cat >\"$t\"/{file} && docker cp \"$t\"/{file} {to}; code=$?; rm -r \"$t\"; exit $code"
         );
         let begin = format!("正在放進 {name}…");
-        self.start(job, order_with(&name, &begin, &["sh", "-c", &command], Some(Through::From(from))));
+        let job = self.new_job(machine, &name);
+        self.start(&job, order_with(&name, &begin, &["sh", "-c", &command], Some(Through::From(from))));
     }
 
     pub fn bring_image(&mut self, machine: &str, from: PathBuf) {
         let name = file_name(&from);
         let work = order_with(&name, &format!("正在匯入 {name}…"), &["docker", "load"], Some(Through::From(from)));
-        self.start(&format!("{machine}/{NEW}{name}"), work);
+        let job = self.new_job(machine, &name);
+        self.start(&job, work);
     }
 
     fn builds(&mut self, ui: &mut Ui, machine: &Machine) {
@@ -1436,7 +1441,7 @@ impl App {
                         heading: "要刪除全部的建置記錄嗎？".into(),
                         text: format!("會刪除 {} 個記錄。建立好的映像檔會留著。", all.len()),
                         yes: "刪除",
-                        job: format!("{}/{NEW}builds", machine.name),
+                        job: self.new_job(&machine.name, "builds"),
                         work: vec![order(BUILDS, "正在刪除…", &["docker", "buildx", "history", "rm", "--all"])],
                     });
                 }
@@ -1596,9 +1601,8 @@ impl App {
         let there = docker.images.iter().any(|its| is_image(its, image));
         let what = to_run.known_as();
         let pull = (!there).then(|| Work::Pull(image.into()));
-        let job =
-            (1..).map(|number| format!("{machine}/{NEW}{what} {number}")).find(|job| !self.jobs.contains_key(job));
-        self.start_all(&job.unwrap_or_default(), pull.into_iter().chain([Work::Run(to_run)]).collect());
+        let job = self.new_job(machine, what);
+        self.start_all(&job, pull.into_iter().chain([Work::Run(to_run)]).collect());
         self.page = Page::Docker(Shelf::Containers);
     }
 
@@ -1695,7 +1699,7 @@ impl App {
     fn export(&mut self, machine: &str, name: &str, all: &[&str]) {
         let last = name.rsplit('/').next().unwrap_or(name);
         (self.pick)(Pick::Save {
-            job: format!("{machine}/{NEW}{name}"),
+            machine: machine.into(),
             name: for_windows(last, ".tar"),
             what: name.into(),
             args: ["docker", "save"].iter().chain(all).map(|word| word.to_string()).collect(),
@@ -1876,9 +1880,14 @@ impl App {
                         self.start(name, Work::Docker(true));
                     }
                 } else if button(ui, Kind::Plain, "停用…").clicked() {
+                    let text = if machine.kubernetes && machine.cluster.is_empty() {
+                        "執行中的容器會停止，Kubernetes 會一起停用，之後要另外啟用。容器、映像檔和資料都會留著。"
+                    } else {
+                        "執行中的容器會停止。容器、映像檔和資料都會留著，重新啟用就能用。"
+                    };
                     self.question = Some(Question::Sure {
                         heading: format!("要停用 {name} 的 Docker 嗎？"),
-                        text: "執行中的容器會停止。容器、映像檔和資料都會留著，重新啟用就能用。".into(),
+                        text: text.into(),
                         yes: "停用",
                         job: name.clone(),
                         work: vec![Work::Docker(false)],

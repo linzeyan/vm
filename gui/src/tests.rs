@@ -1,5 +1,6 @@
 //! The window with a vm.exe that is a shell script: it says what a test wants, and remembers what it was asked.
 
+use std::cell::RefCell;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
 use crate::app::{App, Choice, Failure, Item, Page, Pick, Question, Shelf, Tab, View};
 use crate::docker::{Sort, ToRun, read_mount, read_time, read_variable};
 use crate::host::{Host, Power, Room, SYSTEMS, Tail, Wake, Work, plain, read_machines, settings_file};
-use crate::kube::Part;
+use crate::kube::{Part, Place};
 use crate::look;
 use crate::pages::{name_problem, read_port, user_problem};
 
@@ -1214,6 +1215,23 @@ fn several_containers_are_chosen_and_stopped_at_once() {
 }
 
 #[test]
+fn what_was_confirmed_is_done_also_while_the_same_is_done_to_others() {
+    let fake = Fake::new();
+    fake.put("do", "until [ -e go ]; do sleep 0.02; done");
+    let mut window = with_containers(&fake);
+    click(&mut window, "選取");
+    click(&mut window, "選取 web");
+    click(&mut window, "停止");
+    click(&mut window, "清理…");
+    click(&mut window, "刪除");
+    fake.put("go", "");
+    idle(&mut window);
+    let mut asked = fake.asked();
+    asked.sort();
+    assert_eq!(asked, ["run dev docker container rm aaa eee", "run dev docker stop bbb"]);
+}
+
+#[test]
 fn all_that_is_chosen_is_deleted_after_one_question() {
     let fake = Fake::new();
     let mut window = with_containers(&fake);
@@ -1302,6 +1320,84 @@ fn the_files_of_a_container_are_looked_through() {
     click(&mut window, "檔案");
     window.get_by_label("啟動後才看得到裡面的檔案。");
     assert_eq!(window.state().path, "/", "every container has folders of its own");
+}
+
+#[test]
+fn a_file_is_read_from_its_beginning() {
+    let fake = Fake::new();
+    let text: String = (1..=200).map(|number| format!("line {number}\\n")).collect();
+    fake.put("file", &FILE.replace("user nginx;\\nworker_processes auto;\\n", &text));
+    let mut window = with_containers(&fake);
+    click(&mut window, "web");
+    click(&mut window, "檔案");
+    let seen = |app: &App| app.inside.as_ref().is_some_and(|its| its.feed.ended());
+    until(&mut window, seen);
+    click(&mut window, "entry point.sh");
+    until(&mut window, seen);
+    window.run_steps(5);
+    window.get_by_label("line 1");
+    assert!(window.query_by_label("line 200").is_none());
+}
+
+#[test]
+fn what_is_saved_is_called_as_it_is_and_has_what_a_link_leads_to() {
+    let fake = Fake::new();
+    fake.put("files", &FILES.replace("it's.conf", ".env"));
+    let mut window = with_containers(&fake);
+    let picks = Rc::new(RefCell::new(Vec::new()));
+    let seen = picks.clone();
+    window.state_mut().pick = Box::new(move |pick| seen.borrow_mut().push(pick));
+    click(&mut window, "web");
+    click(&mut window, "檔案");
+    until(&mut window, |app| app.inside.as_ref().is_some_and(|its| its.feed.ended()));
+    click(&mut window, "把 .env 存到電腦…");
+    click(&mut window, "把 lib 存到電腦…");
+    let all: Vec<_> = picks
+        .borrow()
+        .iter()
+        .map(|pick| match pick {
+            Pick::Save { name, args, .. } => (name.clone(), args.last().unwrap().clone()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(all[0].0, ".env");
+    assert_eq!(all[1], ("lib.tar".into(), "docker cp --follow-link 'bbb:/lib' -".into()));
+}
+
+/// The second was the same job as the first, and nothing said that it was not done.
+#[test]
+fn two_files_go_into_a_container_at_the_same_time() {
+    let fake = Fake::new();
+    let mine = fake.folder.join("a.txt");
+    fs::write(&mine, "x").unwrap();
+    let mut window = with_containers_and_a_file(&fake, &mine);
+    window.state_mut().view = View::Files;
+    go(&mut window, Page::Container("bbb".into()));
+    until(&mut window, |app| app.inside.as_ref().is_some_and(|its| its.feed.ended()));
+    fake.put("do", "until [ -e go ]; do sleep 0.02; done");
+    click(&mut window, "放進檔案…");
+    until(&mut window, |app| app.jobs.len() == 1);
+    click(&mut window, "放進檔案…");
+    until(&mut window, |app| app.jobs.len() == 2);
+    fake.put("go", "");
+    idle(&mut window);
+    assert_eq!(fake.asked().iter().filter(|asked| asked.starts_with("run")).count(), 2);
+}
+
+/// Only this program gives the file its name when it is complete.
+#[test]
+fn a_program_that_ends_knows_that_a_file_is_not_complete() {
+    let fake = Fake::new();
+    let mine = fake.folder.join("nginx.tar");
+    fake.put("do", "until [ -e go ]; do sleep 0.02; done; printf all");
+    let mut window = with_containers_and_a_file(&fake, &mine);
+    assert!(!window.state().is_saving());
+    go(&mut window, Page::Docker(Shelf::Images));
+    click(&mut window, "匯出 nginx:alpine…");
+    until(&mut window, App::is_saving);
+    fake.put("go", "");
+    until(&mut window, |app| !app.is_saving());
+    assert_eq!(fs::read(&mine).unwrap(), b"all");
 }
 
 #[test]
@@ -1425,6 +1521,18 @@ fn docker_is_switched_off_after_a_question() {
 }
 
 #[test]
+fn docker_says_that_it_takes_kubernetes_with_it() {
+    let fake = Fake::new();
+    fake.machines(&[&RUNNING.replace("\"docker\":false,\"kubernetes\":false", WITH_KUBERNETES)]);
+    let mut window = fake.open();
+    go(&mut window, Page::Machine("dev".into(), Tab::Settings));
+    window.get_all_by_label("停用…").next().unwrap().click();
+    window.run_steps(3);
+    window.get_by_label_contains("要停用 dev 的 Docker 嗎？");
+    window.get_by_label_contains("Kubernetes 會一起停用，之後要另外啟用。");
+}
+
+#[test]
 fn a_machine_that_shuts_down_takes_no_orders_for_docker() {
     let fake = Fake::new();
     fake.put(
@@ -1477,6 +1585,25 @@ fn what_docker_lacks_is_told_and_can_be_done() {
     click(&mut window, "重新啟動 Docker");
     idle(&mut window);
     assert_eq!(fake.asked(), ["start build", "run build sudo systemctl restart docker.socket docker.service"]);
+}
+
+#[test]
+fn a_machine_that_comes_on_does_not_take_the_place_of_the_one_that_is_shown() {
+    let fake = Fake::new();
+    let with_docker = |its: &str| its.replace(WITH_DOCKER.0, WITH_DOCKER.1);
+    let (build, dev) = (with_docker(STOPPED), with_docker(RUNNING));
+    fake.machines(&[&build, &dev]);
+    let mut window = fake.open();
+    click(&mut window, "容器");
+    until(&mut window, docker_is_seen);
+    click(&mut window, "新增容器");
+    write(&mut window, "要執行的映像檔", "nginx:alpine");
+    fake.machines(&[&dev.replace("\"dev\"", "\"build\""), &dev]);
+    until(&mut window, |app| app.find("build").unwrap().power == Power::On);
+    window.run_steps(2);
+    click(&mut window, "執行");
+    idle(&mut window);
+    assert!(fake.asked()[0].starts_with("run dev "), "{:?}", fake.asked());
 }
 
 #[test]
@@ -1602,13 +1729,14 @@ fn why_kubernetes_could_not_be_installed_is_in_the_log_of_that_machine() {
     fake.machines(&[&member("a"), &member("b")]);
     let mut window = fake.open();
     click(&mut window, "Kubernetes");
-    click(&mut window, "繼續建立");
+    click(&mut window, "接著建立…");
+    click(&mut window, "接著建立");
     idle(&mut window);
     window.get_by_label("Kubernetes 沒有設定好。看過記錄後可以再試一次。");
     click(&mut window, "看記錄");
     assert_eq!(window.state().page, Page::Machine("b".into(), Tab::Logs));
     window.get_by_label("curl: (6) Could not resolve host");
-    assert_eq!(fake.asked(), ["cluster kube new --nodes 3 --os ubuntu --cpu 1 --mem 3072M --disk 20G"]);
+    assert_eq!(fake.asked(), ["cluster kube new --nodes 3 --os ubuntu --cpu 4 --mem 4096M --disk 40G a b"]);
 }
 
 #[test]
@@ -1672,6 +1800,110 @@ fn only_what_was_made_for_a_cluster_is_deleted_with_it() {
     click(&mut window, "刪除");
     idle(&mut window);
     assert_eq!(fake.asked(), ["cluster kube rm --yes"]);
+}
+
+#[test]
+fn a_cluster_gets_more_nodes_that_are_like_those_it_has() {
+    let fake = Fake::new();
+    let mut window = with_cluster(&fake);
+    click(&mut window, "更多 kube");
+    click(&mut window, "增加節點…");
+    window.get_by_label("叢集 kube 的節點");
+    window.get_by_label_contains("不會新增虛擬機");
+    window.state_mut().to_cluster.nodes = 4;
+    window.run_steps(2);
+    window.get_by_label_contains("會新增 kube-4。");
+    click(&mut window, "接著建立");
+    idle(&mut window);
+    let asked = "cluster kube new --nodes 4 --os ubuntu --cpu 4 --mem 4096M --disk 40G kube-1 kube-2 kube-3";
+    assert_eq!(fake.asked(), [asked]);
+
+    click(&mut window, "更多 kube");
+    click(&mut window, "增加節點…");
+    go(&mut window, Page::Kube(Part::Nodes));
+    window.state_mut().kube_of = None;
+    click(&mut window, "kube");
+    click(&mut window, "建立叢集…");
+    window.get_by_label_contains("會新增 kube2-1、kube2-2、kube2-3。");
+}
+
+#[test]
+fn a_machine_that_is_gone_is_not_asked_to_join() {
+    let fake = Fake::new();
+    fake.machines(&[RUNNING, STOPPED]);
+    let mut window = fake.open();
+    go(&mut window, Page::Cluster);
+    click(&mut window, "讓 dev 加入");
+    fake.machines(&[STOPPED]);
+    until(&mut window, |app| app.find("dev").is_none());
+    window.run_steps(2);
+    click(&mut window, "建立");
+    idle(&mut window);
+    assert_eq!(fake.asked(), ["cluster kube new --nodes 3 --os ubuntu --cpu 1 --mem 3072M --disk 20G"]);
+}
+
+#[test]
+fn a_name_that_vm_exe_refuses_cannot_be_given_to_a_cluster() {
+    let fake = Fake::new();
+    let mut window = fake.open();
+    go(&mut window, Page::Cluster);
+    let long = "a".repeat(30);
+    for (name, why) in [("kube-", "頭尾不能是"), ("con", "Windows 把這個名稱留給自己用"), (&long, "最多 29 個字")]
+    {
+        window.state_mut().to_cluster.name = name.into();
+        window.run_steps(2);
+        window.get_by_label_contains(why);
+        assert!(window.get_by_label("建立").accesskit_node().is_disabled());
+    }
+}
+
+/// What the user is about to delete would be in another one.
+#[test]
+fn a_cluster_that_comes_on_does_not_take_the_place_of_the_one_that_is_shown() {
+    let fake = Fake::new();
+    let of = |name: &str, on| node(1, true, on).replace("\"kube\"", &format!("\"{name}\"")).replace("kube-1", name);
+    fake.machines(&[&of("prod", true), &of("first", false)]);
+    let mut window = fake.open();
+    click(&mut window, "Kubernetes");
+    until(&mut window, kube_is_seen);
+    fake.machines(&[&of("prod", true), &of("first", true)]);
+    until(&mut window, |app| app.find("first").unwrap().power == Power::On);
+    click(&mut window, "刪除 api…");
+    window.get_by_label("它在叢集 prod 的命名空間 shop。它的 Pod 會一起刪掉。服務、設定和資料會留著。");
+    click(&mut window, "刪除");
+    idle(&mut window);
+    assert_eq!(fake.asked(), ["run prod kubectl delete --wait=false deployment/api --namespace shop"]);
+}
+
+#[test]
+fn a_node_that_does_not_start_says_why_on_the_page_where_it_was_started() {
+    let fake = Fake::new();
+    fake.put("do", "echo '{\"event\":\"error\",\"code\":\"memory\",\"text\":\"no memory\"}' >&2; exit 1");
+    fake.machines(&[&node(1, true, true), &node(2, true, true), &node(3, true, false)]);
+    let mut window = fake.open();
+    click(&mut window, "Kubernetes");
+    until(&mut window, kube_is_seen);
+    click(&mut window, "節點");
+    click(&mut window, "把 kube-3 開機");
+    idle(&mut window);
+    window.get_by_label_contains("Windows 剩下的記憶體不夠");
+}
+
+#[test]
+fn kubernetes_waits_until_the_machine_is_free() {
+    let fake = Fake::new();
+    fake.put("do", "until [ -e go ]; do sleep 0.02; done");
+    fake.machines(&[STOPPED]);
+    let mut window = fake.open();
+    click(&mut window, "開機");
+    click(&mut window, "Kubernetes");
+    window.get_by_label("正在開機…");
+    assert!(window.get_by_label("啟用 Kubernetes").accesskit_node().is_disabled());
+    fake.put("go", "");
+    idle(&mut window);
+    click(&mut window, "啟用 Kubernetes");
+    idle(&mut window);
+    assert_eq!(fake.asked(), ["start build", "kubernetes build on"]);
 }
 
 #[test]
@@ -1739,6 +1971,55 @@ fn a_pod_shows_its_log_or_why_it_does_not_run() {
     assert!(window.state().kube.is_none(), "nobody looks at it");
 }
 
+/// Each time would be another login to the machine, and the text would be gone for a moment.
+#[test]
+fn the_log_of_a_pod_that_is_done_is_read_once() {
+    let fake = Fake::new();
+    let ends = PROGRAM.replace("\tfollow log ;;\n\"run kubectl\"", "\tcat log; exit ;;\n\"run kubectl\"");
+    assert_ne!(ends, PROGRAM);
+    fake.program(&ends);
+    fake.kube(&KUBE.replace("\"db-0\",\"state\":\"Pending\"", "\"db-0\",\"state\":\"Completed\""));
+    let mut window = with_cluster(&fake);
+    click(&mut window, "Pod");
+    for (pod, times) in [("db-0", 1), ("collector-4kq2z", 2)] {
+        click(&mut window, pod);
+        click(&mut window, "記錄");
+        let ended = |app: &App| app.pod_log.as_ref().is_some_and(|(_, feed)| feed.ended());
+        until(&mut window, ended);
+        window.state_mut().pod_log.as_mut().unwrap().1.since = Instant::now() - Duration::from_secs(10);
+        window.run_steps(5);
+        until(&mut window, ended);
+        let asked = fake.asked();
+        assert_eq!(asked.iter().filter(|asked| asked.contains(pod)).count(), times, "{pod}: {asked:?}");
+        click(&mut window, "回到 Pod");
+    }
+}
+
+#[test]
+fn what_kubernetes_says_about_a_pod_can_be_read_again() {
+    let fake = Fake::new();
+    fake.put("about", "Events: none\n");
+    let mut window = with_cluster(&fake);
+    click(&mut window, "Pod");
+    click(&mut window, "db-0");
+    let read = |app: &App| app.pod_about.as_ref().is_some_and(|(_, feed)| feed.ended());
+    until(&mut window, read);
+    window.run_steps(2);
+    window.get_by_label("Events: none");
+    fake.put("about", "Events: image pulled\n");
+    click(&mut window, "重新整理");
+    until(&mut window, read);
+    window.run_steps(2);
+    window.get_by_label("Events: image pulled");
+
+    fake.put("about", "Ready: True\n");
+    fake.kube(&KUBE.replace("\"Pending\",\"ready\":0", "\"Pending\",\"ready\":1"));
+    until(&mut window, |app| app.kube().is_some_and(|kube| kube.pods.iter().all(|pod| pod.ready > 0)));
+    until(&mut window, read);
+    window.run_steps(2);
+    window.get_by_label("Ready: True");
+}
+
 #[test]
 fn one_namespace_can_be_shown() {
     let fake = Fake::new();
@@ -1784,6 +2065,27 @@ fn a_yaml_file_goes_to_the_server() {
     idle(&mut window);
     assert_eq!(fake.asked(), ["run dev kubectl apply --filename -"]);
     assert_eq!(fs::read_to_string(fake.folder.join("applied")).unwrap(), "kind: Service\n");
+}
+
+#[test]
+fn a_warning_is_not_taken_for_what_went_wrong() {
+    let fake = Fake::new();
+    let yaml = fake.folder.join("shop.yaml");
+    fs::write(&yaml, "kind: Service\n").unwrap();
+    let said = [
+        "Warning: policy/v1beta1 PodDisruptionBudget is deprecated",
+        "E0101 08:15:36.141576    2953 memcache.go:265] couldn't get current server API group list",
+        "Error from server (NotFound): namespaces \"shop\" not found",
+    ];
+    fake.put("do", &format!("printf '%s\\n' '{}' >&2; exit 1", said.join("' '").replace("couldn't", "could not")));
+    fake.machines(&[&RUNNING.replace("\"docker\":false,\"kubernetes\":false", WITH_KUBERNETES)]);
+    let mut window = fake.open_soon(Some(yaml));
+    until(&mut window, |app| app.machines.is_some());
+    click(&mut window, "Kubernetes");
+    until(&mut window, kube_is_seen);
+    click(&mut window, "套用 YAML…");
+    until(&mut window, |app| !app.failures.is_empty());
+    window.get_by_label(&format!("shop.yaml：{}", said[2]));
 }
 
 #[test]
@@ -2132,6 +2434,15 @@ fn every_page_can_be_drawn() {
         picture(&kube, &format!("pod-about-{suffix}"), theme, small, of_kube(second, View::Info));
         picture(&kube, &format!("cluster-{suffix}"), theme, size, |app| app.page = Page::Cluster);
         picture(&kube, &format!("cluster-small-{suffix}"), theme, small, |app| app.page = Page::Cluster);
+        picture(&kube, &format!("cluster-grow-{suffix}"), theme, size, |app| {
+            app.grow_cluster(&Place::cluster("kube"));
+            app.to_cluster.nodes = 4;
+        });
+        picture(&kube, &format!("kube-node-failed-{suffix}"), theme, size, |app| {
+            of_kube(Page::Kube(Part::Nodes), View::Log)(app);
+            let text = "Windows 剩下的記憶體不夠。先關掉一些程式，或把這台的記憶體調小。".into();
+            app.failures.insert("kube-3".into(), Failure { text, again: vec![Work::Start], ..Failure::default() });
+        });
         picture(&fake, &format!("kube-off-{suffix}"), theme, size, |app| app.page = Page::Kube(Part::Workloads));
         picture(
             &kube,
@@ -2141,6 +2452,9 @@ fn every_page_can_be_drawn() {
             show(Page::Docker(Shelf::Containers), |app| app.closed.clear()),
         );
     }
+
+    kube.machines(&[&node(2, true, true), &node(3, true, true)]);
+    picture(&kube, "kube-unfinished-light", Theme::Light, size, |app| app.page = Page::Kube(Part::Workloads));
 
     let empty = Fake::new();
     picture(&empty, "kube-none-dark", Theme::Dark, size, |app| app.page = Page::Kube(Part::Workloads));
