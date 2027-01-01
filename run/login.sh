@@ -22,10 +22,13 @@ fi
 
 mkdir -p /etc/udev/rules.d
 cat >/etc/udev/rules.d/80-vm.rules <<'END'
-SUBSYSTEM=="net", ATTR{address}=="52:54:00:76:6d:*", ENV{NM_UNMANAGED}="1"
+SUBSYSTEM=="net", ATTR{address}=="52:54:00:76:6d:*", ENV{NM_UNMANAGED}="1", ENV{VM_LAN}="1"
 END
 
 if [ -d /run/systemd/system ]; then
+  mkdir -p /etc/systemd/network
+  printf '[Match]\nProperty=VM_LAN=1\n\n[Link]\nUnmanaged=yes\n' >/etc/systemd/network/00-vm.network
+  ! systemctl -q is-active systemd-networkd || networkctl reload
   units=vm-login.service
   if [ -e /sys/fs/selinux/enforce ]; then
     restorecon $program.part
