@@ -1104,6 +1104,16 @@ pub fn open(what: &str) {
     let _ = quiet(Path::new("explorer.exe")).arg(what).spawn();
 }
 
+/// Starts this program once more, and lets its window come to the front.
+pub fn open_again(word: &str) -> std::io::Result<()> {
+    let _next = Command::new(std::env::current_exe()?).arg(word).spawn()?;
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(_next.id())
+    };
+    Ok(())
+}
+
 pub fn open_as_text(file: &Path) {
     let _ = quiet(Path::new("notepad.exe")).arg(file).spawn();
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     Align, Align2, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Layout,
-    Margin, Rect, Response, RichText, Sense, Shadow, Shape, Stroke, StrokeKind, TextEdit, TextStyle, Theme, Ui,
+    Margin, Mesh, Rect, Response, RichText, Sense, Shadow, Shape, Stroke, StrokeKind, TextEdit, TextStyle, Theme, Ui,
     UiBuilder, Visuals, WidgetInfo, WidgetType, pos2, vec2,
 };
 
@@ -407,11 +407,17 @@ pub fn graph(ui: &mut Ui, height: f32, points: &[(f32, f32)], color: Color32) {
     painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0_f32, look(ui).line));
     let at =
         |&(x, y): &(f32, f32)| pos2(rect.left() + x * rect.width(), rect.bottom() - 1.0 - y * (rect.height() - 3.0));
-    for pair in points.windows(2) {
-        let (from, to) = (at(&pair[0]), at(&pair[1]));
-        let below = vec![from, to, pos2(to.x, rect.bottom()), pos2(from.x, rect.bottom())];
-        painter.add(Shape::convex_polygon(below, color.gamma_multiply(0.18), Stroke::NONE));
+    let mut below = Mesh::default();
+    for point in points.iter().map(at) {
+        let next = below.vertices.len() as u32;
+        below.colored_vertex(point, color.gamma_multiply(0.18));
+        below.colored_vertex(pos2(point.x, rect.bottom()), color.gamma_multiply(0.18));
+        if next > 0 {
+            below.add_triangle(next - 2, next - 1, next);
+            below.add_triangle(next - 1, next, next + 1);
+        }
     }
+    painter.add(below);
     painter.add(Shape::line(points.iter().map(at).collect(), Stroke::new(1.5_f32, color)));
 }
 

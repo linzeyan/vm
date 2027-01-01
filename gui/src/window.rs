@@ -96,6 +96,7 @@ impl Program {
         self.app.pick = picker(view.window.clone(), self.chosen.clone(), self.wake.clone());
         view.draw(&mut self.app);
         view.window.set_visible(true);
+        unsafe { SetForegroundWindow(handle(&view.window)) };
         self.view = Some(view);
     }
 

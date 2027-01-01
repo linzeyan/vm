@@ -702,7 +702,7 @@ impl App {
     }
 
     fn reopen(&self, ui: &Ui) {
-        if std::env::current_exe().and_then(|own| std::process::Command::new(own).arg(INSTEAD).spawn()).is_ok() {
+        if host::open_again(INSTEAD).is_ok() {
             ui.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }

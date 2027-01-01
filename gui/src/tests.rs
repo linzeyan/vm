@@ -2273,6 +2273,30 @@ fn picture(fake: &Fake, name: &str, theme: Theme, size: egui::Vec2, prepare: imp
 }
 
 #[test]
+fn a_graph_stays_in_its_place_when_two_samples_come_at_once() {
+    let egui = Context::default();
+    let size = vec2(400.0, 100.0);
+    let input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
+    let mut place = Rect::NOTHING;
+    let out = egui.run_ui(input, |ui| {
+        place = ui.available_rect_before_wrap();
+        look::graph(
+            ui,
+            40.0,
+            &[(0.1, 0.2), (0.5, 0.9), (0.500_01, 0.91), (0.500_01, 0.3), (1.0, 0.4)],
+            egui::Color32::BLUE,
+        );
+    });
+    let place = place.expand(3.0);
+    for shape in egui.tessellate(out.shapes, 1.0) {
+        let egui::epaint::Primitive::Mesh(mesh) = shape.primitive else { continue };
+        for corner in mesh.vertices {
+            assert!(place.contains(corner.pos), "{:?} is not in {place:?}", corner.pos);
+        }
+    }
+}
+
+#[test]
 fn every_page_can_be_drawn() {
     let size = vec2(1080.0, 720.0);
     let page = |name: &str, tab| Page::Machine(name.into(), tab);
