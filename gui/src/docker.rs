@@ -173,6 +173,11 @@ fn all_of(image: &Image) -> Vec<&str> {
     if tags.is_empty() { vec![&image.id] } else { tags }
 }
 
+/// Whether its Kubernetes has images of its own, because its nodes are containers.
+fn takes_images(machine: &Machine) -> bool {
+    machine.kubernetes && machine.kubernetes_nodes > 0
+}
+
 /// Whether this is a name or the beginning of the id of an image, as "docker create" sees it.
 fn is_image(image: &Image, typed: &str) -> bool {
     let id = |text: &str| text.trim_start_matches("sha256:").to_string();
@@ -422,7 +427,11 @@ fn space_of(ui: &mut Ui, high: f32, id: &str, name: &str, click: Click) -> (Rect
 
 /// The place for the buttons of a line. The first one is at the right.
 pub fn buttons(ui: &mut Ui, rect: Rect, id: &str) -> Ui {
-    let right = Rect::from_min_max(pos2(rect.right() - 12.0 - BUTTONS, rect.top()), rect.max - vec2(12.0, 0.0));
+    buttons_in(ui, rect, id, BUTTONS)
+}
+
+pub fn buttons_in(ui: &mut Ui, rect: Rect, id: &str, wide: f32) -> Ui {
+    let right = Rect::from_min_max(pos2(rect.right() - 12.0 - wide, rect.top()), rect.max - vec2(12.0, 0.0));
     ui.interact(right, ui.id().with((id, "buttons")), Sense::click());
     let layout = Layout::right_to_left(Align::Center);
     let mut inside = ui.new_child(UiBuilder::new().id_salt(id).max_rect(right).layout(layout));
@@ -761,7 +770,7 @@ impl App {
         if self.chosen.is_some() {
             self.top_of_chosen_containers(ui, &machine.name, all);
         } else {
-            let own: Vec<_> = all.iter().filter(|its| its.pod.is_empty()).collect();
+            let own: Vec<_> = all.iter().filter(|its| its.is_own()).collect();
             self.top_of_containers(ui, machine, &own);
         }
         self.all_news(ui, &machine.name);
@@ -792,7 +801,7 @@ impl App {
             Line::Project(KUBERNETES, ..) => Vec::new(),
             Line::Project(name, _, found) if self.closed.contains(name) && self.search.trim().is_empty() => found,
             Line::Project(..) => Vec::new(),
-            Line::Container(its) if !its.pod.is_empty() => Vec::new(),
+            Line::Container(its) if !its.is_own() => Vec::new(),
             Line::Container(its) => vec![its],
         });
         let found: Vec<_> = found.map(|its| its.id.as_str()).collect();
@@ -881,7 +890,7 @@ impl App {
             if down { order.reverse() } else { order }.then(a.1.cmp(b.1))
         };
         let mut projects = BTreeMap::<&str, Vec<&Container>>::new();
-        let of = |its: &'a Container| if its.pod.is_empty() { its.project.as_str() } else { KUBERNETES };
+        let of = |its: &'a Container| if its.is_own() { its.project.as_str() } else { KUBERNETES };
         all.iter().for_each(|its| projects.entry(of(its)).or_default().push(its));
         projects.values_mut().for_each(|its| its.sort_by(|a, b| place((&[*a], a.known_as()), (&[*b], b.known_as()))));
         let alone = projects.remove("").unwrap_or_default();
@@ -1032,7 +1041,7 @@ impl App {
     }
 
     fn container_line(&mut self, ui: &mut Ui, machine: &Machine, its: &Container) {
-        let own = its.pod.is_empty();
+        let own = its.is_own();
         let click = self.click_of(ui, &[&its.id], own, Click::Opens);
         let (rect, response) = space(ui, &its.id, its.known_as(), click);
         let (colors, columns) = (look(ui), Columns::of(rect));
@@ -1121,7 +1130,7 @@ impl App {
     /// What is wanted less often. `shell` is whether that is in here too.
     fn container_menu(&mut self, ui: &mut Ui, machine: &Machine, its: &Container, shell: bool) {
         let job = format!("{}/{}", machine.name, its.id);
-        let (own, busy) = (its.pod.is_empty(), self.is_busy(&machine.name, its));
+        let (own, busy) = (its.is_own(), self.is_busy(&machine.name, its));
         let more = icon_button(ui, icon::MORE, &format!("更多 {}", its.known_as()));
         egui::Popup::menu(&more).show(|ui| {
             ui.set_min_width(180.0);
@@ -1186,7 +1195,7 @@ impl App {
                 |ui| {
                     self.container_menu(ui, &machine, its, false);
                     ui.add_enabled_ui(!self.is_busy(&machine.name, its), |ui| {
-                        if !its.pod.is_empty() {
+                        if !its.is_own() {
                             return;
                         }
                         let (kind, icon, text) = match its.runs() {
@@ -1682,6 +1691,17 @@ impl App {
                         app.delete_all(&machine.name, heading, text, &["image", "rm"], &all, None);
                     }
                 });
+                let named: Vec<_> = its.iter().filter(|image| !image.names.is_empty()).collect();
+                if takes_images(machine) {
+                    ui.add_enabled_ui(!named.is_empty(), |ui| {
+                        if button(ui, Kind::Plain, "送到 Kubernetes").clicked() {
+                            let all = named.iter().flat_map(|image| all_of(image)).map(String::from).collect();
+                            let job = app.new_job(&machine.name, "image");
+                            app.start(&job, Work::Load(format!("{} 個映像檔", named.len()), all));
+                            app.chosen = None;
+                        }
+                    });
+                }
                 if button(ui, Kind::Plain, "匯出…").clicked() {
                     let all: Vec<_> = its.iter().flat_map(|image| all_of(image)).collect();
                     app.export(&machine.name, "images", &all);
@@ -1726,6 +1746,29 @@ impl App {
             let right = thing(self, ui, &image.id, true, picture, [&name, &about, &size]);
             let Some(mut right) = right else { return };
             let job = format!("{}/image:{id}", machine.name);
+            let more = icon_button(&mut right, icon::MORE, &format!("更多 {name}"));
+            egui::Popup::menu(&more).show(|ui| {
+                ui.set_min_width(180.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if takes_images(machine) {
+                    ui.add_enabled_ui(!image.names.is_empty(), |ui| {
+                        if button_with(ui, Kind::Quiet, icon::KUBERNETES, "送到 Kubernetes").clicked() {
+                            let job = self.new_job(&machine.name, "image");
+                            let all = all_of(image).into_iter().map(String::from).collect();
+                            self.start(&job, Work::Load(name.clone(), all));
+                            ui.close();
+                        }
+                    });
+                }
+                if button_with(ui, Kind::Quiet, icon::SAVE, "匯出…").clicked() {
+                    self.export(&machine.name, &name, &all_of(image));
+                    ui.close();
+                }
+                if button_with(ui, Kind::Quiet, icon::COPY, "複製名稱").clicked() {
+                    ui.copy_text(name.clone());
+                    ui.close();
+                }
+            });
             right.add_enabled_ui(its.is_empty() && !self.jobs.contains_key(&job), |ui| {
                 if icon_button(ui, icon::DELETE, &format!("刪除 {name}…")).clicked() {
                     let command = [vec!["docker", "image", "rm"], all_of(image)].concat();
@@ -1738,12 +1781,6 @@ impl App {
                     });
                 }
             });
-            if icon_button(&mut right, icon::SAVE, &format!("匯出 {name}…")).clicked() {
-                self.export(&machine.name, &name, &all_of(image));
-            }
-            if icon_button(&mut right, icon::COPY, &format!("複製 {name} 的名稱")).clicked() {
-                right.copy_text(name.clone());
-            }
             if icon_button(&mut right, icon::START, &format!("用 {name} 新增容器")).clicked() {
                 let image = tags_of(image).first().map_or(id, |tag| tag.to_string());
                 self.to_run = ToRun { image, ..ToRun::default() };

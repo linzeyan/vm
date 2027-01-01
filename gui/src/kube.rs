@@ -6,12 +6,14 @@ use std::sync::Arc;
 
 use egui::{Align, Align2, Color32, Frame, Label, Layout, Margin, RichText, Slider, Ui};
 
-use crate::app::{App, Page, Pick, Question, View};
+use crate::app::{App, Page, Pick, Question, USER, View};
 use crate::docker::{
-    BUTTONS, Click, NEW, STARTS, ago, buttons, count, file_name, invite, invite_with, order, order_with, plain_tile,
+    BUTTONS, Click, NEW, STARTS, ago, buttons_in, count, file_name, invite, invite_with, order, order_with, plain_tile,
     short, space, state_dot, table, tail, tile_at, top, two_lines, whole,
 };
-use crate::host::{self, Cluster, Kube, Machine, Node, Pod, Power, SYSTEMS, Service, Size, Through, Work, Workload};
+use crate::host::{
+    self, Cluster, Feed, Kube, Machine, New, Node, Pod, Power, SYSTEMS, Service, Size, Through, Work, Workload,
+};
 use crate::look::{
     self, GAP, Kind, Look, button, button_with, card, choice, chooser, dim, field, icon, icon_button, line, look, page,
     row, switch, tile_of, title, words,
@@ -50,14 +52,37 @@ pub enum Part {
     Pods,
     Services,
     Nodes,
+    All,
 }
 
-const PARTS: [(Part, &str); 4] =
-    [(Part::Workloads, "工作負載"), (Part::Pods, "Pod"), (Part::Services, "服務"), (Part::Nodes, "節點")];
+const PARTS: [(Part, &str); 5] = [
+    (Part::Workloads, "工作負載"),
+    (Part::Pods, "Pod"),
+    (Part::Services, "服務"),
+    (Part::Nodes, "節點"),
+    (Part::All, "所有資源"),
+];
 const VIEWS: [(View, &str); 2] = [(View::Log, "記錄"), (View::Info, "狀況")];
 const MOST_NODES: u32 = 10;
-/// How many MB are downloaded for Kubernetes itself, and for Docker before it.
-const DOWNLOADS: [u32; 2] = [120, 110];
+/// How wide a page is that has room for the parts and the search next to each other.
+const BOTH_IN_ONE_LINE: f32 = 640.0;
+/// How many MB are downloaded for Kubernetes in a machine, for one in containers, and for Docker before it.
+const DOWNLOADS: [u32; 3] = [120, 130, 110];
+const WAYS: [(bool, &str); 2] = [(false, "同一台虛擬機"), (true, "每個節點一台虛擬機")];
+
+/// The machine for a cluster whose nodes are containers.
+pub struct Together {
+    /// Empty for a new one.
+    pub machine: Option<String>,
+    /// Of the new one.
+    pub size: Size,
+}
+
+impl Default for Together {
+    fn default() -> Self {
+        Self { machine: None, size: Size { cpus: 2, memory: 4096, disk: 40 } }
+    }
+}
 
 pub fn blank() -> Cluster {
     let size = Size { cpus: 1, memory: 3072, disk: 20 };
@@ -102,18 +127,31 @@ fn kind_of(workload: &Workload) -> &'static str {
 }
 
 /// Whether Kubernetes itself needs what is in this namespace.
-fn is_own(space: &str) -> bool {
+pub fn is_own(space: &str) -> bool {
     space.starts_with("kube-")
 }
 
 /// A line of a table, with a dot if it has a state, and the place for its buttons. Returns whether the user opens it.
-fn item(
+pub fn item(
     ui: &mut Ui,
     id: &str,
     picture: Result<&str, &str>,
     state: Option<Option<Color32>>,
     words_of: [&str; 3],
     opens: bool,
+) -> (bool, Ui) {
+    item_with(ui, id, picture, state, words_of, opens, BUTTONS)
+}
+
+/// `wide` is the place for its buttons.
+pub fn item_with(
+    ui: &mut Ui,
+    id: &str,
+    picture: Result<&str, &str>,
+    state: Option<Option<Color32>>,
+    words_of: [&str; 3],
+    opens: bool,
+    wide: f32,
 ) -> (bool, Ui) {
     let [name, about, value] = words_of;
     let (rect, response) = space(ui, id, name, if opens { Click::Opens } else { Click::Nothing });
@@ -125,10 +163,10 @@ fn item(
     if let Some(color) = state {
         state_dot(ui, rect, tile, color);
     }
-    let ends = rect.right() - 12.0 - BUTTONS - 16.0;
+    let ends = rect.right() - 12.0 - wide - if wide > 0.0 { 16.0 } else { 4.0 };
     words(ui, egui::pos2(ends, rect.center().y), Align2::RIGHT_CENTER, value, look::Words::Plain, 90.0);
     two_lines(ui, tile.right() + 12.0, ends - 100.0, rect.center().y, name, about);
-    (response.clicked(), buttons(ui, rect, id))
+    (response.clicked(), buttons_in(ui, rect, id, wide))
 }
 
 impl App {
@@ -141,10 +179,14 @@ impl App {
         let comes = |name: &str| {
             let begun = self.jobs.get(name).map(|job| &job.all);
             let failed = self.failures.get(name).map(|failure| &failure.again);
-            begun.into_iter().chain(failed).flatten().any(|work| *work == Work::Kubernetes(true))
+            let mut all = begun.into_iter().chain(failed).flatten();
+            all.any(|work| matches!(work, Work::Kubernetes(true) | Work::Nodes(_)))
         };
         let alone = all().filter(|its| its.cluster.is_empty() && (its.kubernetes || comes(&its.name)));
-        clusters.into_iter().map(Place::cluster).chain(alone.map(|its| Place::alone(&its.name))).collect()
+        // A machine that is made for it is not there yet.
+        let new = self.jobs.keys().chain(self.failures.keys()).filter(|job| self.find(job).is_none() && comes(job));
+        let alone: BTreeSet<&str> = alone.map(|its| its.name.as_str()).chain(new.map(String::as_str)).collect();
+        clusters.into_iter().map(Place::cluster).chain(alone.into_iter().map(Place::alone)).collect()
     }
 
     /// The one that is shown: what the user chose, or the first that is on.
@@ -166,7 +208,7 @@ impl App {
     }
 
     /// What it says, if it can be shown. If not, the page says what to do.
-    fn ready_kube(&mut self, ui: &mut Ui) -> Option<(Place, Machine, Arc<Kube>)> {
+    pub fn ready_kube(&mut self, ui: &mut Ui) -> Option<(Place, Machine, Arc<Kube>)> {
         let place = self.place();
         let server = place.as_ref().and_then(|place| self.server(place)).cloned();
         let kube = self.kube();
@@ -219,10 +261,10 @@ impl App {
                     let about = "可以重新啟動它。執行中的 Pod 會繼續。";
                     if !self.jobs.contains_key(&job) && invite(ui, "Kubernetes 沒有回應", about, "重新啟動 Kubernetes")
                     {
-                        let restart = if server.system == "alpine" {
-                            "sudo rc-service k3s restart"
-                        } else {
-                            "sudo systemctl restart k3s"
+                        let restart = match server.system.as_str() {
+                            _ if server.kubernetes_nodes > 0 => "docker restart k3d-vm-server-0",
+                            "alpine" => "sudo rc-service k3s restart",
+                            _ => "sudo systemctl restart k3s",
                         };
                         self.start(&job, order("Kubernetes", "正在重新啟動 Kubernetes…", &[restart]));
                     }
@@ -236,7 +278,7 @@ impl App {
         let all: Vec<_> = self.machines.iter().flatten().cloned().collect();
         if all.is_empty() {
             ui.heading("Kubernetes");
-            let about = "叢集會自己新增需要的虛擬機。只要一台的話，先新增虛擬機，再回來啟用。";
+            let about = "叢集會自己新增需要的虛擬機。只要一個節點的話，先新增虛擬機，再回來啟用。";
             invite_with(ui, "Kubernetes 在虛擬機裡執行", about, |ui| {
                 if button(ui, Kind::Main, "建立叢集…").clicked() {
                     self.new_cluster();
@@ -249,7 +291,19 @@ impl App {
         }
         let mut chosen = all.iter().position(|its| self.docker_of.as_ref() == Some(&its.name)).unwrap_or(0);
         let place = Place::alone(&all[chosen].name);
-        top(ui, "", "Kubernetes", |_| {}, |ui| self.switch_kube(ui, &place));
+        let installed = all[chosen].kubernetes_installed;
+        top(
+            ui,
+            "",
+            "Kubernetes",
+            |_| {},
+            |ui| {
+                self.switch_kube(ui, &place);
+                if installed {
+                    self.menu_of_place(ui, &place);
+                }
+            },
+        );
         if all.len() > 1 {
             let names: Vec<_> = all.iter().enumerate().map(|(number, its)| (number, its.name.as_str())).collect();
             if choice(ui, &names, &mut chosen) {
@@ -275,7 +329,7 @@ impl App {
             if button(ui, Kind::Plain, "建立叢集…").clicked() {
                 self.new_cluster();
             }
-            dim(ui, "叢集是用好幾台虛擬機組成的 Kubernetes。");
+            dim(ui, "叢集有好幾個節點，可以都在同一台虛擬機裡。");
         });
     }
 
@@ -298,9 +352,13 @@ impl App {
                 ui.set_min_width(180.0);
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for other in self.places() {
-                    let nodes = self.members(&other).len();
-                    let name =
-                        if other.cluster { format!("{}（{nodes} 台）", other.name) } else { other.name.clone() };
+                    let members = self.members(&other);
+                    let inside = members.first().map_or(0, |its| its.kubernetes_nodes);
+                    let name = match other.cluster {
+                        true => format!("{}（{} 台）", other.name, members.len()),
+                        false if inside > 0 => format!("{}（{inside} 個節點）", other.name),
+                        false => other.name.clone(),
+                    };
                     if button(ui, Kind::Quiet, &name).clicked() {
                         self.kube_of = Some(other);
                         self.page = Page::Kube(Part::Workloads);
@@ -330,6 +388,7 @@ impl App {
         let job = self.jobs.get(&place.job());
         let begun = job.into_iter().flat_map(|job| &job.all).find_map(|work| match work {
             Work::Kubernetes(on) => Some(*on),
+            Work::Nodes(_) => Some(true),
             Work::OfCluster(_, what) => Some(*what == "start"),
             _ => None,
         });
@@ -372,6 +431,7 @@ impl App {
         let stay: Vec<_> = members.iter().filter(|its| !its.made).map(|its| its.name.clone()).collect();
         let go: Vec<_> = members.iter().filter(|its| its.made).map(|its| its.name.clone()).collect();
         let is_there = !members.is_empty() && !self.jobs.contains_key(&place.job());
+        let installed = !place.cluster && members.iter().any(|its| its.kubernetes_installed);
         let more = icon_button(ui, icon::MORE, &format!("更多 {}", place.name));
         egui::Popup::menu(&more).show(|ui| {
             ui.set_min_width(180.0);
@@ -393,6 +453,16 @@ impl App {
                     self.question = Some(ask_for_cluster(place, &go, &stay));
                     ui.close();
                 }
+                if installed && button_with(ui, Kind::Quiet, icon::DELETE, "刪除 Kubernetes…").clicked() {
+                    self.question = Some(Question::Sure {
+                        heading: format!("要刪除 {} 的 Kubernetes 嗎？", place.name),
+                        text: "會刪除裡面建立過的所有東西和資料，還有下載的檔案，救不回來。虛擬機和 Docker 自己的容器會留著。".into(),
+                        yes: "刪除",
+                        job: place.job(),
+                        work: vec![Work::NoKubernetes],
+                    });
+                    ui.close();
+                }
             });
         });
     }
@@ -412,34 +482,47 @@ impl App {
             }
             self.all_news(ui, &server.name);
             let before = part;
-            ui.horizontal(|ui| {
+            let pods = kube.pods.iter().map(|its| &its.space);
+            let workloads = kube.workloads.iter().map(|its| &its.space);
+            let services = kube.services.iter().map(|its| &its.space);
+            let spaced = !matches!(part, Part::Nodes | Part::All);
+            let spaces = spaced.then(|| pods.chain(workloads).chain(services).collect());
+            if ui.available_width() < BOTH_IN_ONE_LINE {
                 choice(ui, &PARTS, &mut part);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let wide = (ui.available_width() - 150.0).clamp(90.0, 200.0);
-                    field(ui, &mut self.search, "搜尋名稱", wide, "搜尋");
-                    if part != Part::Nodes {
-                        self.choose_space(ui, &kube);
-                    }
+                ui.horizontal(|ui| self.find_in(ui, spaces));
+            } else {
+                ui.horizontal(|ui| {
+                    choice(ui, &PARTS, &mut part);
+                    self.find_in(ui, spaces);
                 });
-            });
+            }
             if part != before {
                 self.search.clear();
                 self.page = Page::Kube(part);
             }
             match part {
                 Part::Workloads => self.workloads(ui, &server, &kube),
-                Part::Pods => self.pods(ui, &place, &server, &kube),
+                Part::Pods => self.pods(ui, &server, &kube),
                 Part::Services => self.services(ui, &server, &kube),
                 Part::Nodes => self.nodes(ui, &place, &server, &kube),
+                Part::All => self.types(ui),
             }
         });
     }
 
-    /// The namespaces that have something.
-    fn choose_space(&mut self, ui: &mut Ui, kube: &Kube) {
-        let pods = kube.pods.iter().map(|its| &its.space);
-        let workloads = kube.workloads.iter().map(|its| &its.space);
-        let all: BTreeSet<&String> = pods.chain(workloads).chain(kube.services.iter().map(|its| &its.space)).collect();
+    /// The search at the right, and the namespaces if there are any to choose from.
+    pub fn find_in(&mut self, ui: &mut Ui, spaces: Option<BTreeSet<&String>>) {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let wide = (ui.available_width() - 150.0).clamp(90.0, 200.0);
+            field(ui, &mut self.search, "搜尋名稱", wide, "搜尋");
+            if let Some(spaces) = spaces {
+                self.choose_space(ui, &spaces);
+            }
+        });
+    }
+
+    /// `all` are the namespaces that have something.
+    fn choose_space(&mut self, ui: &mut Ui, all: &BTreeSet<&String>) {
         if !all.contains(&self.kube_space) {
             self.kube_space.clear();
         }
@@ -458,7 +541,7 @@ impl App {
     }
 
     /// Those that the user is looking for. What Kubernetes itself needs comes last.
-    fn wanted<'a, T>(&self, all: &'a [T], name: impl Fn(&T) -> (&str, &str)) -> Vec<&'a T> {
+    pub fn wanted<'a, T>(&self, all: &'a [T], name: impl Fn(&T) -> (&str, &str)) -> Vec<&'a T> {
         let search = self.search.trim().to_lowercase();
         let wanted = |its: &&T| {
             let (space, name) = name(its);
@@ -470,7 +553,7 @@ impl App {
     }
 
     /// Another Kubernetes, or another namespace, can have a thing of the same name.
-    fn where_is(&self, space: &str) -> String {
+    pub fn where_is(&self, space: &str) -> String {
         self.place().map_or(String::new(), |place| {
             let of = if place.cluster { "叢集 " } else { " " };
             format!("它在{of}{} 的命名空間 {space}。", place.name)
@@ -557,7 +640,7 @@ impl App {
         }
     }
 
-    fn pods(&mut self, ui: &mut Ui, place: &Place, server: &Machine, kube: &Kube) {
+    fn pods(&mut self, ui: &mut Ui, server: &Machine, kube: &Kube) {
         let all = self.wanted(&kube.pods, |its| (&its.space, &its.name));
         if all.is_empty() {
             dim(ui, "這裡沒有 Pod。");
@@ -568,7 +651,8 @@ impl App {
             let (id, name) = (format!("pod/{}/{}", its.space, its.name), &its.name);
             let job = format!("{}/{id}", server.name);
             let (state, color) = state_of(its, look(ui));
-            let node = if place.cluster && !its.node.is_empty() { format!(" · {}", its.node) } else { String::new() };
+            let node =
+                if kube.nodes.len() > 1 && !its.node.is_empty() { format!(" · {}", its.node) } else { String::new() };
             let again =
                 if its.restarts == 0 { String::new() } else { format!(" · 重新啟動 {} 次", its.restarts) };
             let about = format!("{state} · {}{node}{again}", its.space);
@@ -726,32 +810,14 @@ impl App {
                 });
             });
             if self.view == View::Info {
-                self.about_pod(ui, name);
+                if let Some((_, feed)) = &self.pod_about {
+                    told(ui, feed, name, true);
+                }
             } else if let Some((_, feed)) = &self.pod_log
                 && tail(ui, &mut self.search_log, feed, name)
             {
                 self.pod_log = None;
             }
-        });
-    }
-
-    /// What Kubernetes says about a pod. The end of it is what happened to it.
-    fn about_pod(&self, ui: &mut Ui, name: &str) {
-        let Some((_, feed)) = &self.pod_about else { return };
-        if let Some(why) = feed.failure().and_then(|notice| notice.say("")) {
-            problem(ui, &why);
-            return;
-        }
-        let seen = feed.seen.lock().expect("no thread panics");
-        let text = host::plain(&String::from_utf8_lossy(&seen));
-        paper(ui).show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
-            if text.is_empty() {
-                dim(ui, if feed.ended() { "讀不到這個 Pod 的狀況。" } else { "正在讀取…" });
-                return;
-            }
-            let area = egui::ScrollArea::vertical().id_salt(("about", name)).auto_shrink(false).stick_to_bottom(true);
-            area.show(ui, |ui| ui.add(Label::new(RichText::new(text.trim_end()).monospace()).wrap().selectable(true)));
         });
     }
 
@@ -841,6 +907,158 @@ impl App {
     }
 
     pub fn cluster_page(&mut self, ui: &mut Ui) {
+        if self.apart || self.grows().is_some() {
+            self.cluster_of_machines(ui);
+        } else {
+            self.cluster_in_one(ui);
+        }
+    }
+
+    fn choose_way(&mut self, ui: &mut Ui) {
+        choice(ui, &WAYS, &mut self.apart);
+        let about = match self.apart {
+            true => "比較像正式環境：關掉其中一台，就能看到叢集怎麼反應。每台都要佔自己的記憶體。",
+            false => "每個節點是虛擬機裡的一個容器。建立得快，也最省記憶體。",
+        };
+        dim(ui, about);
+        ui.add_space(GAP);
+    }
+
+    /// Why a machine cannot have a cluster of containers.
+    fn no_room_for_cluster(&self, its: &Machine) -> Option<&'static str> {
+        match () {
+            _ if !its.cluster.is_empty() => Some("已經是叢集的節點"),
+            _ if its.kubernetes_installed => Some("已經有 Kubernetes"),
+            _ if self.jobs.contains_key(&its.name) => Some("正在忙別的事"),
+            _ => None,
+        }
+    }
+
+    fn cluster_in_one(&mut self, ui: &mut Ui) {
+        let all: Vec<_> = self.machines.iter().flatten().cloned().collect();
+        let can = |name: &String| all.iter().any(|its| its.name == *name && self.no_room_for_cluster(its).is_none());
+        if !self.together.machine.as_ref().is_some_and(can) {
+            self.together.machine = None;
+        }
+        let machine = self.together.machine.as_ref().and_then(|name| self.find(name)).cloned();
+        let free = std::iter::once("kube".into()).chain((2..).map(|number| format!("kube{number}")));
+        let free: String = free.into_iter().find(|name| !self.is_taken(name)).unwrap_or_default();
+        let typed = self.to_cluster.name.clone();
+        let name = machine.as_ref().map(|its| its.name.clone());
+        let name = name.unwrap_or_else(|| if typed.is_empty() { free.clone() } else { typed });
+        let taken = self.is_taken(&name).then_some("已經有這台虛擬機了。");
+        let wrong = if machine.is_some() { None } else { taken.or_else(|| name_problem(&name)) };
+        let bar = Frame::new().fill(look(ui).window).inner_margin(Margin::symmetric(28, 14));
+        heading(ui, "建立叢集");
+        egui::Panel::bottom("cluster").frame(bar).show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(wrong.is_none(), |ui| {
+                    if button(ui, Kind::Main, "建立").clicked() {
+                        self.make_cluster_in_one(name.clone());
+                    }
+                });
+                if button(ui, Kind::Plain, "取消").clicked() {
+                    self.page = Page::Kube(Part::Workloads);
+                }
+                let [_, own, docker] = DOWNLOADS;
+                let size = own + if machine.as_ref().is_some_and(|its| its.docker_installed) { 0 } else { docker };
+                let text = match &machine {
+                    Some(its) => format!("會在 {} 裡下載約 {size} MB。", its.name),
+                    None => format!("會新增虛擬機 {name}，在裡面下載約 {size} MB。"),
+                };
+                ui.add(Label::new(RichText::new(text).size(12.5).color(look(ui).dim)).wrap());
+            });
+        });
+        page(ui, "cluster", |ui| {
+            self.choose_way(ui);
+            title(ui, "叢集");
+            card(ui, |ui| {
+                let about = match &machine {
+                    Some(its) => {
+                        let (system, memory) = (host::system_name(&its.system), gigabytes(its.size.memory));
+                        format!("{system}，{} 核，{memory}。裡面原本的東西不會動。", its.size.cpus)
+                    }
+                    None => "為叢集新增一台，或選既有的。".into(),
+                };
+                const ONE_MORE: &str = "新增一台";
+                row(ui, "虛擬機", &about, |ui| {
+                    let of = chooser(ui, machine.as_ref().map_or(ONE_MORE, |its| &its.name));
+                    egui::Popup::menu(&of).show(|ui| {
+                        ui.set_min_width(180.0);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        if button_with(ui, Kind::Quiet, icon::ADD, ONE_MORE).clicked() {
+                            self.together.machine = None;
+                            ui.close();
+                        }
+                        for its in &all {
+                            let why = self.no_room_for_cluster(its);
+                            let name = why.map_or(its.name.clone(), |why| format!("{}（{why}）", its.name));
+                            ui.add_enabled_ui(why.is_none(), |ui| {
+                                if button(ui, Kind::Quiet, &name).clicked() {
+                                    self.together.machine = Some(its.name.clone());
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
+                });
+                if machine.is_none() {
+                    line(ui);
+                    row(ui, "名稱", "虛擬機的名稱。", |ui| {
+                        field(ui, &mut self.to_cluster.name, &free, 240.0, "虛擬機的名稱");
+                    });
+                    if let Some(wrong) = wrong {
+                        problem(ui, wrong);
+                    }
+                }
+                line(ui);
+                row(ui, "節點", "其中一個負責管理，也會執行 Pod。", |ui| {
+                    let nodes = &mut self.to_cluster.nodes;
+                    *nodes = (*nodes).clamp(2, MOST_NODES);
+                    slide(ui, "節點", format!("{nodes} 個"), Slider::new(nodes, 2..=MOST_NODES));
+                });
+            });
+            if machine.is_none() {
+                title(ui, "新增的虛擬機");
+                card(ui, |ui| {
+                    self.choose_system(ui, "節點都在這台裡面。");
+                    line(ui);
+                    sizes(ui, &mut self.together.size, LEAST_DISK, self.cpus, self.memory);
+                });
+            }
+        });
+    }
+
+    fn choose_system(&mut self, ui: &mut Ui, about: &str) {
+        row(ui, "系統", about, |ui| {
+            let of = chooser(ui, host::system_name(self.to_cluster.system));
+            egui::Popup::menu(&of).show(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (system, name, _) in SYSTEMS {
+                    if button(ui, Kind::Quiet, name).clicked() {
+                        self.to_cluster.system = system;
+                        ui.close();
+                    }
+                }
+            });
+        });
+    }
+
+    fn make_cluster_in_one(&mut self, name: String) {
+        let its = std::mem::replace(&mut self.to_cluster, blank());
+        let together = std::mem::take(&mut self.together);
+        let mut all = vec![Work::Nodes(its.nodes)];
+        if together.machine.is_none() {
+            let (user, script) = (USER.into(), String::new());
+            all.insert(0, Work::New(New { system: its.system, name: name.clone(), user, size: together.size, script }));
+        }
+        self.start_all(&name, all);
+        self.kube_of = Some(Place::alone(&name));
+        self.page = Page::Kube(Part::Nodes);
+    }
+
+    /// Each node is a machine.
+    fn cluster_of_machines(&mut self, ui: &mut Ui) {
         if let Some(all) = &self.machines {
             let its = &mut self.to_cluster;
             let can = |name: &String| {
@@ -892,6 +1110,9 @@ impl App {
             });
         });
         page(ui, "cluster", |ui| {
+            if grows.is_none() {
+                self.choose_way(ui);
+            }
             title(ui, "叢集");
             card(ui, |ui| {
                 row(ui, "名稱", "新的虛擬機會用它開頭，例如 kube-1。", |ui| match &grows {
@@ -919,18 +1140,7 @@ impl App {
             }
             title(ui, "新增的虛擬機");
             card(ui, |ui| {
-                row(ui, "系統", "每一台都一樣。", |ui| {
-                    let of = chooser(ui, host::system_name(self.to_cluster.system));
-                    egui::Popup::menu(&of).show(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        for (system, name, _) in SYSTEMS {
-                            if button(ui, Kind::Quiet, name).clicked() {
-                                self.to_cluster.system = system;
-                                ui.close();
-                            }
-                        }
-                    });
-                });
+                self.choose_system(ui, "每一台都一樣。");
                 line(ui);
                 sizes(ui, &mut self.to_cluster.size, LEAST_DISK, self.cpus, self.memory);
             });
@@ -990,6 +1200,27 @@ impl App {
     }
 }
 
+/// What kubectl says about something. The end of it is what happened to it.
+pub fn told(ui: &mut Ui, feed: &Feed<Vec<u8>>, name: &str, from_the_end: bool) {
+    if let Some(why) = feed.failure().and_then(|notice| notice.say("")) {
+        problem(ui, &why);
+        return;
+    }
+    let seen = feed.seen.lock().expect("no thread panics");
+    let text = host::plain(&String::from_utf8_lossy(&seen));
+    paper(ui).show(ui, |ui| {
+        ui.set_min_size(ui.available_size());
+        if text.is_empty() {
+            dim(ui, if feed.ended() { "讀不到它的狀況。" } else { "正在讀取…" });
+            return;
+        }
+        let area = egui::ScrollArea::vertical().id_salt(("about", name)).auto_shrink(false);
+        area.stick_to_bottom(from_the_end).show(ui, |ui| {
+            ui.add(Label::new(RichText::new(text.trim_end()).monospace()).wrap().selectable(true));
+        });
+    });
+}
+
 fn cluster_problem(name: &str) -> Option<&'static str> {
     // Something like "-10" goes behind it for each machine.
     if name.len() > 29 {
@@ -1000,7 +1231,7 @@ fn cluster_problem(name: &str) -> Option<&'static str> {
 
 /// What switching it on takes in this machine.
 fn needs(machine: &Machine) -> String {
-    let [own, before] = DOWNLOADS;
+    let [own, _, before] = DOWNLOADS;
     let size = if machine.kubernetes_installed { 0 } else { own } + if machine.docker_installed { 0 } else { before };
     let download = match size {
         0 => "它還裝在這台裡面，不用再下載。".into(),

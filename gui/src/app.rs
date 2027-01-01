@@ -12,10 +12,10 @@ use egui::{Align, Color32, Layout, Panel, RichText, Theme, Ui, vec2};
 
 use crate::docker::{BUILDS, KUBERNETES, NEW, Show, Sort, ToRun};
 use crate::host::{
-    self, About, Cluster, Computer, Container, Docker, Feed, Host, ITSELF, Inside, Kube, Machine, Message, New, Notice,
-    Order, Pod, Power, SYSTEMS, Size, Tail, Through, Work, system_name,
+    self, About, Cluster, Computer, Container, Docker, Feed, Host, ITSELF, Inside, Kube, Latest, Machine, Message, New,
+    Notice, Objects, Order, Pod, Power, SYSTEMS, Size, Tail, Through, Type, Work, system_name,
 };
-use crate::kube::{self, Part, Place};
+use crate::kube::{self, Part, Place, Together};
 use crate::look::{self, GAP, Kind, button, button_with, choice, dim, entry, icon, icon_button, look};
 use crate::pages::{Log, gigabytes};
 
@@ -36,6 +36,10 @@ pub enum Page {
     Kube(Part),
     /// By its namespace and its name.
     Pod(String, String),
+    /// All things of this type in Kubernetes.
+    Objects(String),
+    /// One of them, by its namespace and its name.
+    Object(String, String, String),
     /// A cluster that is not there yet.
     Cluster,
     New,
@@ -86,7 +90,7 @@ impl Shelf {
 
     fn count(self, docker: &Docker) -> Option<usize> {
         match self {
-            Self::Containers => Some(docker.containers.iter().filter(|its| its.pod.is_empty()).count()),
+            Self::Containers => Some(docker.containers.iter().filter(|its| its.is_own()).count()),
             Self::Images => Some(docker.images.len()),
             Self::Volumes => Some(docker.volumes.len()),
             Self::Networks => Some(docker.networks.len()),
@@ -240,7 +244,7 @@ pub struct App {
     pub log: Log,
     /// The machine whose Docker is shown, if the user chose one.
     pub docker_of: Option<String>,
-    pub docker: Option<(String, Feed<Option<Arc<Docker>>>)>,
+    pub docker: Option<(String, Latest<Docker>)>,
     seen: Option<Arc<Docker>>,
     pub used: BTreeMap<String, VecDeque<Sample>>,
     /// Of these containers.
@@ -271,7 +275,7 @@ pub struct App {
     /// The Kubernetes that is shown, if the user chose one.
     pub kube_of: Option<Place>,
     /// What is in it, by the machine with its server.
-    pub kube: Option<(String, Feed<Option<Arc<Kube>>>)>,
+    pub kube: Option<(String, Latest<Kube>)>,
     /// Of this pod.
     pub pod_log: Option<(String, Feed<Tail>)>,
     /// What Kubernetes knows about a pod, by its name and its state.
@@ -279,6 +283,16 @@ pub struct App {
     /// The namespace that is shown, or nothing for all.
     pub kube_space: String,
     pub to_cluster: Cluster,
+    /// Whether each node of it is to be a machine, and not a container.
+    pub apart: bool,
+    /// Where those containers are to be.
+    pub together: Together,
+    /// The types of things in the Kubernetes of this machine.
+    pub types: Option<(String, Latest<Vec<Type>>)>,
+    /// All of one type, by the machine and the type.
+    pub objects: Option<((String, String), Latest<Objects>)>,
+    /// What kubectl says about one, by the command for it.
+    pub object: Option<(Vec<String>, Feed<Vec<u8>>)>,
     pub editor: Option<PathBuf>,
     pub copied: Option<(String, Instant)>,
     pub cpus: u32,
@@ -344,6 +358,11 @@ impl App {
             pod_about: None,
             kube_space: String::new(),
             to_cluster: kube::blank(),
+            apart: false,
+            together: Together::default(),
+            types: None,
+            objects: None,
+            object: None,
             editor: host::editor(),
             copied: None,
             cpus: host::all_cpus(),
@@ -440,7 +459,8 @@ impl App {
     /// Whether the machine, or its Docker or Kubernetes, is about to be off.
     fn goes_off(&self, machine: &Machine) -> bool {
         let ends = |work: &Work| match work {
-            Work::Stop | Work::Cut | Work::Delete | Work::Docker(false) | Work::Kubernetes(false) => true,
+            Work::Stop | Work::Cut | Work::Delete | Work::Docker(false) => true,
+            Work::Kubernetes(false) | Work::NoKubernetes => true,
             Work::OfCluster(_, what) => *what != "start",
             _ => false,
         };
@@ -520,7 +540,7 @@ impl App {
 
     /// Keeps what vm.exe tells about Kubernetes the same as what the page shows. Without its pages it is not asked.
     pub fn follow_kube(&mut self) {
-        let shown = matches!(self.page, Page::Kube(_) | Page::Pod(..));
+        let shown = matches!(self.page, Page::Kube(_) | Page::Pod(..) | Page::Objects(_) | Page::Object(..));
         let place = self.place().filter(|_| shown);
         let on = |its: &&Machine| its.power == Power::On && !self.goes_off(its);
         let server = place.as_ref().and_then(|place| self.server(place).filter(on).map(|its| its.name.clone()));
@@ -532,9 +552,10 @@ impl App {
             self.kube = server.clone().map(|name| (name.clone(), self.host.watch_kube(&name)));
         }
         let Some((server, kube)) = server.zip(self.kube()).filter(|(_, kube)| kube.on) else {
-            (self.pod_log, self.pod_about) = (None, None);
+            self.forget_kube();
             return;
         };
+        self.follow_objects(&server);
         let pod = if let Page::Pod(space, name) = &self.page {
             let pod = kube.pods.iter().find(|its| its.space == *space && its.name == *name);
             if pod.is_none() {
@@ -562,6 +583,11 @@ impl App {
         }
     }
 
+    fn forget_kube(&mut self) {
+        (self.pod_log, self.pod_about) = (None, None);
+        (self.types, self.objects, self.object) = (None, None, None);
+    }
+
     fn forget_docker(&mut self) {
         (self.container_logs, self.inspected, self.sizes) = (None, None, None);
         (self.inside, self.builds, self.build_log) = (None, None, None);
@@ -571,7 +597,8 @@ impl App {
     pub fn rest(&mut self) {
         self.docker = None;
         self.forget_docker();
-        (self.kube, self.pod_log, self.pod_about) = (None, None, None);
+        self.kube = None;
+        self.forget_kube();
         self.pick = Box::new(|_| {});
     }
 
@@ -654,6 +681,13 @@ impl App {
                 Work::Kubernetes(on) => {
                     (its.docker, its.kubernetes) = (its.docker || *on, *on);
                     (its.docker_installed, its.kubernetes_installed) = (true, true);
+                }
+                Work::Nodes(nodes) => {
+                    (its.docker, its.kubernetes, its.kubernetes_nodes) = (true, true, *nodes);
+                    (its.docker_installed, its.kubernetes_installed) = (true, true);
+                }
+                Work::NoKubernetes => {
+                    (its.kubernetes, its.kubernetes_installed, its.kubernetes_nodes) = (false, false, 0);
                 }
                 _ => {}
             }
@@ -821,6 +855,8 @@ impl App {
                 Page::Run => self.run_page(ui),
                 Page::Kube(part) => self.kube_page(ui, part),
                 Page::Pod(space, name) => self.pod_page(ui, &space, &name),
+                Page::Objects(of) => self.objects_page(ui, &of),
+                Page::Object(of, space, name) => self.object_page(ui, &of, &space, &name),
                 Page::Cluster => self.cluster_page(ui),
                 Page::New => self.new_page(ui),
                 Page::Settings => self.settings_page(ui),
@@ -911,7 +947,8 @@ impl App {
         }
         if self.machines.is_some() {
             ui.add_space(12.0);
-            let open = matches!(self.page, Page::Kube(_) | Page::Pod(..) | Page::Cluster);
+            let of_kube = matches!(self.page, Page::Kube(_) | Page::Pod(..) | Page::Objects(_) | Page::Object(..));
+            let open = of_kube || self.page == Page::Cluster;
             if look::shelf(ui, icon::KUBERNETES, "Kubernetes", None, open).clicked() {
                 self.search.clear();
                 self.page = Page::Kube(Part::Workloads);
@@ -1100,7 +1137,7 @@ impl App {
 }
 
 /// Whether it is time to ask again.
-fn over<T>(feed: &Feed<T>) -> bool {
+pub fn over<T>(feed: &Feed<T>) -> bool {
     const PAUSE: Duration = Duration::from_secs(3);
     feed.ended() && feed.since.elapsed() > PAUSE
 }

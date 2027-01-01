@@ -45,6 +45,7 @@ type Machine struct {
 	// Kubernetes is whether its server runs here, for this machine alone or for the cluster that it belongs to.
 	Kubernetes          bool   `json:"kubernetes,omitzero"`
 	KubernetesInstalled bool   `json:"kubernetesInstalled,omitzero"` // for this machine alone
+	KubernetesNodes     int    `json:"kubernetesNodes,omitzero"`     // how many containers are its nodes, 0 if the machine itself is the only one
 	Cluster             string `json:"cluster,omitzero"`
 	Node                int    `json:"node,omitzero"`           // its number in the network of all clusters, from 1 to 254
 	Joined              bool   `json:"joined,omitzero"`         // whether k3s is set up in it

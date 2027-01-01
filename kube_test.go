@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -305,5 +306,34 @@ func TestServerOfAClusterStaysWhereItIs(t *testing.T) {
 	}
 	if n := freeNode([]*Machine{small, same, {Name: "alone"}}); n != 2 {
 		t.Errorf("the next number is %d", n)
+	}
+}
+
+func TestKubernetesIsToldWhatToDo(t *testing.T) {
+	useTempHome(t)
+	m := saved(t, "dev")
+	for _, args := range [][]string{
+		nil, {"yes"}, {"on", "off"}, {"watch"}, {"kinds"}, {"list", "nodes"}, {"off", "--nodes", "3"}, {"on", "--nodes"}, {"on", "--yes"}, {"load"},
+	} {
+		if err := m.kubernetes(args); err != errUsage {
+			t.Errorf("%v: got %v", args, err)
+		}
+	}
+	if err := m.kubernetes([]string{"load", "busybox"}); err == nil || !strings.Contains(err.Error(), "dev has no such nodes") {
+		t.Errorf("load without nodes: %v", err)
+	}
+	m.KubernetesInstalled, m.KubernetesNodes = true, 3
+	for args, want := range map[string]string{
+		"on --nodes 11": "a machine has room for 1 to 10 nodes",
+		"on --nodes 2":  "the Kubernetes of dev has 3 nodes, delete it first: vm kubernetes dev rm",
+		"on --nodes 1":  "the Kubernetes of dev has 3 nodes, delete it first: vm kubernetes dev rm",
+	} {
+		if err := m.kubernetes(strings.Fields(args)); err == nil || err.Error() != want {
+			t.Errorf("%s: got %v", args, err)
+		}
+	}
+	// k3s in the machine would take the files and the port of the one in the containers.
+	if err := m.canJoin("kube"); err == nil {
+		t.Error("it can join a cluster")
 	}
 }

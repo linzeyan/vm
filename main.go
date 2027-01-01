@@ -36,8 +36,13 @@ const usage = `vm runs Linux machines on Windows.
   vm port NAME             show the ports of the machine that Windows reaches at localhost, all of them by itself
   vm port NAME 8080:80     let localhost:8080 lead to port 80 as well; undo it with: vm port NAME 8080 --remove
   vm docker NAME on|off    install Docker in the machine and start it, or stop it
-  vm kubernetes NAME on|off
-                           the same for Kubernetes, which uses the images and containers of that Docker
+  vm kubernetes NAME on [--nodes 3]
+                           the same for Kubernetes, which uses the images and containers of that Docker;
+                           with --nodes it is a cluster inside this machine, each node is a container
+  vm kubernetes NAME off|rm
+                           rm deletes Kubernetes and everything in it
+  vm kubernetes NAME load IMAGE...
+                           give the nodes that are containers images of Docker, which they do not have by themselves
   vm cluster NAME new [--nodes 3] [--os ubuntu] [--cpu 1] [--mem 3G] [--disk 20G] [MACHINE...]
                            make a Kubernetes cluster of these machines, and of new ones like this until there are enough
   vm cluster NAME start|stop|rm
@@ -50,7 +55,8 @@ const usage = `vm runs Linux machines on Windows.
 
   vm --json COMMAND...     for programs: ls, port, qemu and version print JSON, and every line on stderr is a JSON object;
                            there is also: vm --json watch; vm --json docker NAME with watch, logs CONTAINER..., files CONTAINER PATH
-                           or pull IMAGE; and vm --json kubernetes NAME with watch or logs NAMESPACE POD CONTAINER...
+                           or pull IMAGE; and vm --json kubernetes NAME with watch, kinds, list KIND
+                           or logs NAMESPACE POD CONTAINER...
 `
 
 var errUsage = problemf("usage", "usage")
@@ -379,6 +385,7 @@ type status struct {
 
 	Kubernetes          bool   `json:"kubernetes"` // whether its server runs here
 	KubernetesInstalled bool   `json:"kubernetesInstalled"`
+	KubernetesNodes     int    `json:"kubernetesNodes"` // how many containers are its nodes, 0 if the machine itself is one
 	Cluster             string `json:"cluster"`
 	Made                bool   `json:"madeForCluster"` // it goes together with the cluster
 
@@ -404,7 +411,7 @@ func (m *Machine) outside() status {
 		Init: m.initState(), User: m.User, Script: m.InitScript, Folder: m.path(""),
 		Docker: m.Docker, DockerInstalled: m.Docker || m.DockerInstalled,
 		Kubernetes: m.Kubernetes, KubernetesInstalled: m.Kubernetes || m.KubernetesInstalled || m.Joined,
-		Cluster: m.Cluster, Made: m.Made,
+		KubernetesNodes: m.KubernetesNodes, Cluster: m.Cluster, Made: m.Made,
 	}
 }
 

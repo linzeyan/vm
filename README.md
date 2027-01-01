@@ -28,7 +28,7 @@ vm stop dev              正常關機；--force 直接斷電
 vm set dev --cpu 4 --mem 4G --disk 40G     調整規格，可以只寫其中一項
 vm port dev              看 VM 有哪些 port 在 Windows 的 localhost 用得到
 vm docker dev on         在 dev 裡安裝並啟用 Docker，見下面的「Docker」；off 停用
-vm kubernetes dev on     在 dev 裡安裝並啟用 Kubernetes，見下面的「Kubernetes」；off 停用
+vm kubernetes dev on     在 dev 裡安裝並啟用 Kubernetes，見下面的「Kubernetes」；off 停用，rm 刪除
 vm cluster kube new      用三台新的 VM 建立 Kubernetes 叢集；start、stop、rm 一次處理整個叢集
 vm rm dev                刪除 VM 和裡面所有的檔案；--yes 不詢問
 vm qemu                  看現在用哪一份 QEMU，也可以下載或換一份
@@ -72,18 +72,36 @@ vm version
 
 - **容器**：每個容器的狀態、連接埠、CPU、記憶體；啟動、停止、重新啟動、刪除，打開裡面的終端機，用瀏覽器打開。按「選取」可以一次處理好幾個。Compose 專案是一組，可以整組操作、一起看記錄。點一個容器可以看它的記錄、設定、裡面的檔案和最近兩分鐘的用量；檔案可以存到電腦，也可以放進去。
 - **新增容器**：填映像檔、連接埠、環境變數（可以貼上 `.env` 的內容）和要掛載的資料夾，Windows 的資料夾直接寫 `C:\資料:/data`（只能用 C 槽的）。
-- **映像檔、Volume、網路**：誰在用、多大；下載映像檔、刪除、清理沒在用的。映像檔可以匯出成一個檔案，再匯入別台。
+- **映像檔、Volume、網路**：誰在用、多大；下載映像檔、刪除、清理沒在用的。映像檔可以匯出成一個檔案，再匯入別台，也可以[送到 Kubernetes](#kubernetes)。
 - **建置**：`docker build` 和 `docker compose build` 的結果、花多久和過程。
 
 `vm docker dev off` 只停掉服務和所有容器，開機也不再啟動。下載的檔案、容器和資料都留著，再 `on` 不用重新下載。Windows 這邊沒有 `docker` 指令，用 `vm run dev docker ps` 或 VM 的終端機。
 
 ## Kubernetes
 
-用的是 [k3s](https://k3s.io/)。有兩種做法，都在視窗左邊的「Kubernetes」，也都有指令。
+用的是 [k3s](https://k3s.io/)。有三種做法，都在視窗左邊的「Kubernetes」，也都有指令：
 
-**一台 VM**：按「啟用 Kubernetes」，或執行 `vm kubernetes dev on`。它和這台的 Docker 共用映像檔，所以 `docker build` 做好的映像檔可以直接用，不用推到別的地方；YAML 裡的標籤不要用 `latest`，或寫上 `imagePullPolicy: IfNotPresent`，不然 Kubernetes 會先去網路上找。還沒有 Docker 的話會一起裝。Kubernetes 的容器在「容器」頁自成一組，只能看。
+| | 節點是什麼 | 適合 |
+|---|---|---|
+| 一個節點 | VM 本身 | 執行自己的程式，不用送映像檔 |
+| 同一台 VM 的叢集 | VM 裡的容器 | 要有好幾個節點，又要省記憶體 |
+| 好幾台 VM 的叢集 | 每個節點一台 VM | 要像正式環境，例如試一台關機會怎樣 |
 
-**叢集**：好幾台 VM 組成一個 Kubernetes。按「建立叢集…」，或執行：
+**一個節點**：按「啟用 Kubernetes」，或執行 `vm kubernetes dev on`。它和這台的 Docker 共用映像檔，所以 `docker build` 做好的映像檔可以直接用，不用推到別的地方；YAML 裡的標籤不要用 `latest`，或寫上 `imagePullPolicy: IfNotPresent`，不然 Kubernetes 會先去網路上找。還沒有 Docker 的話會一起裝。Kubernetes 的容器在「容器」頁自成一組，只能看。
+
+**同一台 VM 的叢集**：按「建立叢集…」，它會新增一台 VM，也可以選既有的。或執行：
+
+```
+vm kubernetes dev on --nodes 3       在 dev 裡建立三個節點，最多 10 個
+vm kubernetes dev load web:1         把 Docker 的映像檔 web:1 送進每個節點
+vm kubernetes dev rm                 刪除它，和裡面建立過的所有東西；--yes 不詢問
+```
+
+- 每個節點是一個容器，用 [k3d](https://k3d.io/) 建立，第一次下載約 130 MB。在「容器」頁的「Kubernetes 的容器」看得到，只能看：不要自己停止或刪除它們。它們的 Volume 不會列出來。停用以後，`docker container prune` 也會刪掉它們。
+- 節點有自己的映像檔，不用 Docker 的。`docker build` 做好後，在「映像檔」頁那一列的選單按「送到 Kubernetes」，或用上面的 `load`。重新 build 之後要再送一次。YAML 裡的標籤和上面一樣，不要用 `latest`。
+- 節點的數量建立後不能改，要先 `rm`。
+
+**好幾台 VM 的叢集**：在「建立叢集…」選「每個節點一台虛擬機」，或執行：
 
 ```
 vm cluster kube new                                  新增三台 VM：kube-1、kube-2、kube-3，每台 1 vCPU、3 GB
@@ -96,7 +114,7 @@ vm cluster kube rm                                   刪除叢集，見下面
 - 規格最高的那台負責管理，也會執行 Pod。它是整個叢集的中心，關機時其他台的 Pod 繼續執行，但不能做任何改變。
 - 建立到一半失敗的話，再執行一次同樣的 `new`，會從停下來的地方接著做。
 - `rm` 會刪掉為叢集新增的 VM。原本就有的 VM 會留著，只移除裡面的 Kubernetes 和它的資料。
-- 叢集裡的 Kubernetes 不用 Docker，用自己的映像檔。要用自己做的映像檔，先推到映像檔的倉庫。
+- 這種叢集不用 Docker，用自己的映像檔。要用自己做的映像檔，先推到映像檔的倉庫。
 - VM 之間有自己的網路 `198.19.0.x`，Windows 和別台電腦都連不到。
 
 `kubectl` 在負責管理的那台 VM 裡直接能用，例如 `vm run dev kubectl get pods`。有網頁的服務可以用名稱打開：`default` 命名空間的服務 `web` 是 `http://web.default.k8s.localhost`，和 [Docker 的名稱](#docker)一樣用 Windows 的連接埠 80。沒有裝 Traefik（Ingress 和 Gateway）和 metrics-server，需要的話自己加。
@@ -106,6 +124,7 @@ vm cluster kube rm                                   刪除叢集，見下面
 - **工作負載**：準備好幾個 Pod、要幾個；增加、減少、重新啟動、刪除。點一個就看它的 Pod。
 - **Pod**：記錄，或是它為什麼跑不起來；打開裡面的終端機、刪除。
 - **服務、節點**：打開服務的網頁；每個節點的狀態、位址和規格。
+- **所有資源**：Kubernetes 有的每一種東西，`kube-system` 裡的和自己加的種類（CRD）也算。點一個可以看它的 YAML 和狀況，也可以刪除。
 - **套用 YAML**：選一個檔案，等於 `kubectl apply`。
 
 `vm kubernetes dev off` 只停掉服務和所有 Pod，開機也不再啟動。下載的檔案和建立過的東西都留著，再 `on` 不用重新下載。
@@ -225,7 +244,7 @@ wslpath -w .                                轉換路徑，-u 是反方向
 
 指令最前面加 `--json`，例如 `vm --json ls`。`ls` 和 `port` 在 stdout 輸出 JSON；stderr 每一行是一個 JSON 物件，回報進度和錯誤。[VDITerm](https://github.com/linzeyan/VDITerm) 的虛擬機功能就是這樣用的。
 
-`vm --json ls` 是陣列，每台一個物件：`name`、`system`（`--os` 的值）、`state`（`stopped`、`running`、`waiting for disk space`）、`cpus`、`memoryMB`、`usedGB`、`diskGB`、`drive`（沒掛上就是空字串）、`ready`（開著，而且已經登入得進去）、`resized`（CPU 或記憶體改了，下次開機才生效）、`init`（初始化腳本：`running`、`unfinished`、`done`，沒有腳本就是空字串）、`docker`（Docker 有沒有啟用）、`dockerInstalled`（Docker 有沒有裝在裡面，停用後還在）、`kubernetes`（Kubernetes 的管理端在不在這台，單獨一台或叢集都算）、`kubernetesInstalled`（Kubernetes 有沒有裝在裡面，停用後還在）、`cluster`（屬於哪個叢集，沒有就是空字串）、`madeForCluster`（是不是為叢集新增的，刪除叢集時會一起刪）。
+`vm --json ls` 是陣列，每台一個物件：`name`、`system`（`--os` 的值）、`state`（`stopped`、`running`、`waiting for disk space`）、`cpus`、`memoryMB`、`usedGB`、`diskGB`、`drive`（沒掛上就是空字串）、`ready`（開著，而且已經登入得進去）、`resized`（CPU 或記憶體改了，下次開機才生效）、`init`（初始化腳本：`running`、`unfinished`、`done`，沒有腳本就是空字串）、`docker`（Docker 有沒有啟用）、`dockerInstalled`（Docker 有沒有裝在裡面，停用後還在）、`kubernetes`（Kubernetes 的管理端在不在這台，單獨一台或叢集都算）、`kubernetesInstalled`（Kubernetes 有沒有裝在裡面，停用後還在）、`kubernetesNodes`（節點是這台裡的幾個容器，這台自己就是節點的話是 0）、`cluster`（屬於哪個叢集，沒有就是空字串）、`madeForCluster`（是不是為叢集新增的，刪除叢集時會一起刪）。
 
 另外還有：`user`、`script`（初始化腳本在 Windows 的路徑，沒有就是空字串）、`folder`（放這台所有檔案的資料夾）。
 
@@ -236,7 +255,7 @@ wslpath -w .                                轉換路徑，-u 是反方向
 `vm --json docker NAME watch` 一直執行，直到它的 stdin 關閉：先印一行，之後 Docker 有任何改變就再印一行，容器在執行時每 2 秒更新用量。每一行是一個物件：
 
 - `on`：Docker 有沒有回應。沒有時，下面的都是空的。
-- `containers`：`id`、`name`、`project`、`service`（Compose 的，沒有就是空字串）、`pod`（Kubernetes 的，`命名空間/Pod/容器`，沒有就是空字串）、`image`、`imageID`、`created`（1970 年起的秒數）、`state`（Docker 的用詞）、`exitCode`、`load`（佔 VM 所有 CPU 的百分之幾）、`heldMB`、`ports`（VM 這邊的號碼，Windows 的見 `ls`）、`volumes`、`networks`、`address`（在瀏覽器裡的名稱，例如 `web.localhost`；看起來沒有網頁就是空字串）。
+- `containers`：`id`、`name`、`project`、`service`（Compose 的，沒有就是空字串）、`pod`（Kubernetes 的，`命名空間/Pod/容器`，沒有就是空字串）、`node`（它是不是 Kubernetes 的節點）、`image`、`imageID`、`created`（1970 年起的秒數）、`state`（Docker 的用詞）、`exitCode`、`load`（佔 VM 所有 CPU 的百分之幾）、`heldMB`、`ports`（VM 這邊的號碼，Windows 的見 `ls`）、`volumes`、`networks`、`address`（在瀏覽器裡的名稱，例如 `web.localhost`；看起來沒有網頁就是空字串）。
 - `images`：`id`、`names`、`mb`、`created`。`volumes`：`name`、`project`。`networks`：`name`、`driver`、`subnet`、`project`。
 
 `vm --json docker NAME logs CONTAINER…` 印出最後 5000 行記錄和之後的每一行，直到 stdin 關閉。好幾個容器時平分這 5000 行（每個至少 100 行），每行前面是「名稱 | 」；有一個讀不到時，它的那一行寫的是原因。`vm --json docker NAME files CONTAINER PATH` 印出執行中的容器裡一個路徑的內容，容器裡沒有 shell 也可以。`folder` 是 `true` 時看 `entries`（`name`、`kind`（`folder`、`file`、`other`，連結看它指到的）、`to`（連結指到哪）、`bytes`、`changed`），不然看 `bytes` 和 `text`（最前面 1 MB，不是文字就是 `null`）。`vm --json docker NAME pull IMAGE` 下載映像檔。其他的事用 `vm run NAME docker …` 做。
@@ -248,6 +267,8 @@ wslpath -w .                                轉換路徑，-u 是反方向
 - `workloads`：`kind`（`deployment`、`statefulset`、`daemonset`）、`namespace`、`name`、`ready`、`wanted`、`images`、`created`。
 - `pods`：`namespace`、`name`、`state`（和 `kubectl get pods` 的用詞一樣）、`ready`（幾個容器準備好了）、`containers`、`restarts`、`node`、`created`。
 - `services`：`namespace`、`name`、`type`、`ports`（只有 TCP）、`address`（在瀏覽器裡的名稱；看起來沒有網頁就是空字串）。
+
+`vm --json kubernetes NAME kinds` 印出它有的所有種類，之後有任何改變就再印一行：每一行是陣列，每種一個物件，有 `name`（`kubectl` 用的，例如 `deployments.apps`）、`kind`、`group`、`namespaced`（在不在命名空間裡）、`count`。`vm --json kubernetes NAME list KIND` 也是這樣，`KIND` 是上面的 `name`；每一行是一個物件，`columns` 是 `kubectl get` 的欄位（沒有 `Name` 和 `Age`），`objects` 每個有 `namespace`（不在命名空間裡就是空字串）、`name`、`created`（0 是它沒有說）、`cells`（和 `columns` 一樣多）。
 
 `vm --json kubernetes NAME logs NAMESPACE POD CONTAINER…` 和 Docker 的 `logs` 一樣。其他的事用 `vm run NAME kubectl …` 做。
 

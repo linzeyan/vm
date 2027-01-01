@@ -45,7 +45,10 @@ func TestContainersAreListedByName(t *testing.T) {
 				"Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"web"},
 				"Mounts":[{"Type":"volume","Name":"files"},{"Type":"bind","Source":"/mnt/c"}],
 				"NetworkSettings":{"Networks":{"shop_default":{"IPAddress":"172.18.0.2"},"bridge":{"IPAddress":""}}}},
-			{"Id":"a","Names":["/web/store","/db"],"Image":"postgres:18","State":"exited","Status":"Exited (137) 3 days ago"}]`)
+			{"Id":"a","Names":["/web/store","/db"],"Image":"postgres:18","State":"exited","Status":"Exited (137) 3 days ago"},
+			{"Id":"c","Names":["/k3d-vm-server-0"],"State":"running","Status":"Up","Ports":[{"PrivatePort":6443,"PublicPort":6443,"Type":"tcp"},
+				{"PrivatePort":80,"Type":"tcp"}],"Labels":{"app":"k3d","k3d.cluster":"vm"}},
+			{"Id":"d","Names":["/other-server-0"],"State":"exited","Status":"Exited (0) 1 day ago","Labels":{"app":"k3d","k3d.cluster":"other"}}]`)
 	})
 	all, err := d.containers()
 	if err != nil {
@@ -53,6 +56,8 @@ func TestContainersAreListedByName(t *testing.T) {
 	}
 	want := []container{
 		{ID: "a", Name: "db", Image: "postgres:18", State: "exited", Exit: 137},
+		{ID: "c", Name: "k3d-vm-server-0", State: "running", Node: true, Ports: []int{6443}, webPort: 80},
+		{ID: "d", Name: "other-server-0", State: "exited"},
 		{
 			ID: "b", Name: "web", Project: "shop", Service: "web", Image: "nginx", ImageID: "i", Created: 7, State: "running",
 			Ports: []int{8080}, Volumes: []string{"files"}, Networks: []string{"bridge", "shop_default"},

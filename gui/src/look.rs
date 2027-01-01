@@ -542,14 +542,12 @@ pub fn entry(ui: &mut Ui, name: &str, about: &str, dot_color: Option<Option<Colo
     }
     focus(ui, &response, ROUND);
     let left = rect.left() + if dot_color.is_some() { 30.0 } else { 12.0 };
-    let inside = ui.painter().with_clip_rect(rect.shrink2(vec2(6.0, 0.0)));
+    let (y, wide) = (rect.center().y, rect.right() - 6.0 - left);
     if about.is_empty() {
-        let at = pos2(left, rect.center().y);
-        inside.text(at, Align2::LEFT_CENTER, name, FontId::proportional(BODY), look.text);
+        words(ui, pos2(left, y), Align2::LEFT_CENTER, name, Words::Plain, wide);
     } else {
-        let y = rect.center().y;
-        inside.text(pos2(left, y), Align2::LEFT_BOTTOM, name, FontId::new(BODY, bold()), look.text);
-        inside.text(pos2(left, y + 1.0), Align2::LEFT_TOP, about, FontId::proportional(SMALL), look.dim);
+        words(ui, pos2(left, y), Align2::LEFT_BOTTOM, name, Words::Name, wide);
+        words(ui, pos2(left, y + 1.0), Align2::LEFT_TOP, about, Words::Small, wide);
     }
     if let Some(color) = dot_color {
         dot(ui, pos2(rect.left() + 16.0, rect.top() + if about.is_empty() { 16.0 } else { 15.0 }), color);

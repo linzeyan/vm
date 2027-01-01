@@ -43,6 +43,11 @@ func (m *Machine) byName(client *ssh.Client, isNew bool) (*byName, io.Closer, er
 		end = login
 	}
 	services := func() ([]service, error) {
+		if now, err := openMachine(m.Name); err == nil && now.KubernetesNodes > 1 {
+			if _, err := output(client, routeToServices); err != nil {
+				return nil, err
+			}
+		}
 		api, err := newKubeAPI(client)
 		if err != nil {
 			return nil, err

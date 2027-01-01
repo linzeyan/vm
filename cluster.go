@@ -149,6 +149,8 @@ func (m *Machine) canJoin(cluster string) error {
 		return fmt.Errorf("%s belongs to the cluster %s already", m.Name, m.Cluster)
 	case m.Cluster == "" && m.Kubernetes:
 		return fmt.Errorf("%s has a Kubernetes of its own, stop it first: vm kubernetes %s off", m.Name, m.Name)
+	case m.Cluster == "" && m.KubernetesNodes > 0:
+		return fmt.Errorf("%s has a Kubernetes of its own, delete it first: vm kubernetes %s rm", m.Name, m.Name)
 	}
 	return nil
 }
@@ -218,7 +220,7 @@ func startCluster(name string, members []*Machine) error {
 	if !server.Joined {
 		tell("kubernetes", "setting up the server of %s in %s", name, server.Name)
 		config := fmt.Sprintf(kubeOfCluster, server.lanAddress(), cards[at], server.lanAddress())
-		if err := server.runKubeScript(clients[at], roleServer, config, "on"); err != nil {
+		if err := server.runKubeScript(clients[at], ofK3s(roleServer, config), "on"); err != nil {
 			return err
 		}
 		if err := server.change(func() { server.Joined, server.Kubernetes = true, true }); err != nil {
@@ -249,7 +251,7 @@ func startCluster(name string, members []*Machine) error {
 			return err
 		}
 		config := fmt.Sprintf(kubeOfAgent, server.lanAddress(), token, m.lanAddress(), cards[i])
-		if err := m.runKubeScript(clients[i], roleAgent, config, "on"); err != nil {
+		if err := m.runKubeScript(clients[i], ofK3s(roleAgent, config), "on"); err != nil {
 			return err
 		}
 		if err := api.waitForNode(m.Name, m.kubePatience()); err != nil {
@@ -366,7 +368,7 @@ func (m *Machine) leaveCluster() error {
 		return err
 	}
 	defer client.Close()
-	if err := m.runKubeScript(client, roleAgent, "", "remove"); err != nil {
+	if err := m.runKubeScript(client, ofK3s(roleAgent, ""), "remove"); err != nil {
 		return err
 	}
 	if err := m.unplug(); err != nil {

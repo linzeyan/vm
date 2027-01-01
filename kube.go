@@ -11,6 +11,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -26,8 +27,12 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-//go:embed kube.sh
-var kubeScript string
+var (
+	//go:embed kube.sh
+	kubeScript string
+	//go:embed k3d.sh
+	k3dScript string
+)
 
 const kubeServer = "127.0.0.1:6443"
 
@@ -39,24 +44,61 @@ const (
 write-kubeconfig-mode: "0644"`
 )
 
+// A cluster in containers is called k3dCluster by k3d.
+const (
+	k3dCluster      = "vm"
+	k3dServer       = "k3d-vm-server-0"
+	mostNodesInside = 10
+	routeToServices = `sudo ip route replace 10.43.0.0/16 via "$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' ` + k3dServer + `)"`
+)
+
 func (m *Machine) kubernetes(args []string) error {
 	switch {
-	case len(args) == 1 && (args[0] == "on" || args[0] == "off"):
-		return m.switchKubernetes(args[0])
 	case asJSON && len(args) == 1 && args[0] == "watch":
 		return m.watchKubernetes()
+	case asJSON && len(args) == 1 && args[0] == "kinds":
+		return m.watchKinds()
+	case asJSON && len(args) == 2 && args[0] == "list":
+		return m.watchObjects(args[1])
 	case asJSON && len(args) >= 3 && args[0] == "logs":
 		return m.podLogs(args[1], args[2], args[3:])
+	case len(args) >= 2 && args[0] == "load":
+		return m.loadImages(args[1:])
+	case len(args) == 0:
+		return errUsage
 	}
-	return errUsage
+	nodes := 0
+	flags := flag.NewFlagSet("", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	yes := flags.Bool("yes", false, "")
+	flags.IntVar(&nodes, "nodes", 0, "")
+	switch {
+	case flags.Parse(args[1:]) != nil || flags.NArg() > 0 || nodes != 0 && args[0] != "on" || *yes && args[0] != "rm":
+		return errUsage
+	case nodes < 0 || nodes > mostNodesInside:
+		return fmt.Errorf("a machine has room for 1 to %d nodes", mostNodesInside)
+	case args[0] == "on" || args[0] == "off":
+		return m.switchKubernetes(args[0], nodes)
+	case args[0] != "rm":
+		return errUsage
+	case !*yes && !confirm(fmt.Sprintf("Delete the Kubernetes of %s and everything in it?", m.Name)):
+		return errors.New("nothing deleted")
+	}
+	return m.switchKubernetes("remove", 0)
 }
 
-// switchKubernetes is for a machine alone, whose Kubernetes has the images and containers of its Docker.
-func (m *Machine) switchKubernetes(to string) error {
+// switchKubernetes is for a machine alone. With one node its Kubernetes has the images and containers of its Docker,
+// with more each node is a container. 0 leaves the number as it is.
+func (m *Machine) switchKubernetes(to string, nodes int) error {
 	if m.Cluster != "" {
 		return fmt.Errorf("%s belongs to the cluster %s, use: vm cluster %s start|stop|rm", m.Name, m.Cluster, m.Cluster)
 	}
-	if to == "on" && !m.Docker {
+	installed := m.Kubernetes || m.KubernetesInstalled
+	before := max(m.KubernetesNodes, 1)
+	if nodes = cmp.Or(nodes, before); installed && nodes != before {
+		return fmt.Errorf("the Kubernetes of %s has %d nodes, delete it first: vm kubernetes %s rm", m.Name, before, m.Name)
+	}
+	if !m.Docker && (to == "on" || before > 1) {
 		if err := m.switchDocker("on"); err != nil {
 			return err
 		}
@@ -66,13 +108,97 @@ func (m *Machine) switchKubernetes(to string) error {
 		return err
 	}
 	defer client.Close()
-	if to == "on" {
-		tellSetup("kubernetes", "Kubernetes", m.Name, m.Kubernetes || m.KubernetesInstalled)
+	switch {
+	case to == "on":
+		tellSetup("kubernetes", "Kubernetes", m.Name, installed)
+		if before > 1 && nodes == 1 { // It was begun, but never finished.
+			if err := m.runKubeScript(client, k3dScript, "remove"); err != nil {
+				return err
+			}
+		}
+		err := m.change(func() {
+			if m.KubernetesNodes = nodes; nodes == 1 {
+				m.KubernetesNodes = 0
+			}
+		})
+		if err != nil {
+			return err
+		}
+	case m.Kubernetes && before == 1 && to == "remove":
+		if err := m.runKubeScript(client, ofK3s(roleServer, kubeAlone), "off"); err != nil {
+			return err
+		}
 	}
-	if err := m.runKubeScript(client, roleServer, kubeAlone, to); err != nil {
+	script := ofK3s(roleServer, kubeAlone)
+	if nodes > 1 {
+		script = fmt.Sprintf("nodes=%d\n%s", nodes, k3dScript)
+	}
+	if nodes > 1 && to == "on" && !installed {
+		if err := m.runKubeScript(client, script, "get"); err != nil {
+			return err
+		}
+		images, err := output(client, "cat /etc/rancher/k3d-images")
+		if err != nil {
+			return err
+		}
+		for _, image := range strings.Fields(images) {
+			if _, err := output(client, "docker image inspect "+quote(image)); err == nil {
+				continue
+			}
+			if err := pull(client, image); err != nil {
+				return err
+			}
+		}
+		tellSetup("kubernetes", "Kubernetes", m.Name, true)
+	}
+	if err := m.runKubeScript(client, script, to); err != nil {
 		return err
 	}
-	return m.change(func() { m.Kubernetes, m.KubernetesInstalled = to == "on", true })
+	return m.change(func() {
+		m.Kubernetes, m.KubernetesInstalled = to == "on", to != "remove"
+		if to == "remove" {
+			m.KubernetesNodes = 0
+		}
+	})
+}
+
+// loadImages gives the nodes images of Docker.
+func (m *Machine) loadImages(names []string) error {
+	if m.KubernetesNodes == 0 {
+		return fmt.Errorf("only the nodes of a Kubernetes with --nodes have images of their own, %s has no such nodes", m.Name)
+	}
+	client, err := m.loginIfOn()
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	var images strings.Builder
+	for _, name := range names {
+		images.WriteString(" " + quote(name))
+	}
+	for i := range m.KubernetesNodes {
+		node := k3dServer
+		if i > 0 {
+			node = fmt.Sprintf("k3d-%s-agent-%d", k3dCluster, i-1)
+		}
+		tell("loading", "loading into %s", node)
+		var said bytes.Buffer
+		command := fmt.Sprintf("set -o pipefail; docker save%s | docker exec -i %s ctr -n k8s.io images import -", images.String(), node)
+		code, err := m.shell(client, fmt.Sprintf("bash -c %s 2>&1", quote(command)), nil, &said)
+		if err != nil {
+			return err
+		}
+		if code != 0 {
+			problem := regexp.MustCompile("(?m)^(Error|ctr: ).*").FindString(said.String())
+			return errors.New(cmp.Or(problem, strings.TrimSpace(said.String())))
+		}
+	}
+	return nil
+}
+
+// ofK3s is the script that sets k3s up in the machine itself.
+func ofK3s(role, config string) string {
+	return fmt.Sprintf("role=%s\nconfig=%s\n%s", role, quote(config), kubeScript)
 }
 
 // change saves what f does to the settings.
@@ -94,7 +220,7 @@ func (m *Machine) kubePatience() time.Duration {
 	return 10 * time.Minute
 }
 
-func (m *Machine) runKubeScript(client *ssh.Client, role, config, what string) error {
+func (m *Machine) runKubeScript(client *ssh.Client, script, what string) error {
 	log, err := os.Create(m.path("kubernetes.log"))
 	if err != nil {
 		return err
@@ -104,7 +230,7 @@ func (m *Machine) runKubeScript(client *ssh.Client, role, config, what string) e
 	if !asJSON {
 		output.to = io.MultiWriter(os.Stdout, log)
 	}
-	script := fmt.Sprintf("role=%s\nconfig=%s\npatience=%.0f\n%s", role, quote(config), m.kubePatience().Seconds(), commonScript+kubeScript)
+	script = fmt.Sprintf("patience=%.0f\n%s%s", m.kubePatience().Seconds(), commonScript, script)
 	code, err := m.shell(client, fmt.Sprintf("sudo bash -c %s kube %s %s 2>&1", quote(script), what, m.User), nil, output)
 	if err == nil && code != 0 {
 		err = fmt.Errorf("exit code %d", code)

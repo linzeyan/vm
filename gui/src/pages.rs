@@ -224,8 +224,11 @@ impl App {
                 if let Some(Work::New(new)) = job.all.iter().find(|work| matches!(work, Work::New(_))) {
                     let script = if new.script.is_empty() { "" } else { "，再執行初始化腳本" };
                     // This window goes on with the machine after QEMU.
-                    let close =
-                        if job.all.len() == 1 { "可以關掉這個視窗，它會自己做完。" } else { "" };
+                    let close = match job.all.last() {
+                        Some(Work::New(_)) if job.all.len() == 1 => "可以關掉這個視窗，它會自己做完。",
+                        Some(Work::Nodes(_)) => "然後建立叢集，做完前先不要關掉這個視窗。",
+                        _ => "",
+                    };
                     dim(ui, format!("下載、建立、開機{script}。{close}"));
                 }
                 if matches!(&job.all[..], [one] if one.goes_on_alone() && !matches!(one, Work::New(_))) {

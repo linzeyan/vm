@@ -5,6 +5,7 @@
 mod app;
 mod docker;
 mod host;
+mod kinds;
 mod kube;
 mod look;
 mod pages;

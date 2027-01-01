@@ -92,6 +92,8 @@ pub struct Machine {
     /// Whether the server of a Kubernetes is in it.
     pub kubernetes: bool,
     pub kubernetes_installed: bool,
+    /// How many containers are its nodes, or 0 if the machine itself is one.
+    pub kubernetes_nodes: u32,
     /// The cluster that it belongs to, or nothing.
     pub cluster: String,
     /// Whether it is deleted together with the cluster.
@@ -139,6 +141,7 @@ pub fn read_machines(json: &str) -> Option<Vec<Machine>> {
             names: m["names"] == true,
             kubernetes: m["kubernetes"].as_bool()?,
             kubernetes_installed: m["kubernetesInstalled"].as_bool()?,
+            kubernetes_nodes: number("kubernetesNodes")?,
             cluster: text("cluster")?,
             made: m["madeForCluster"].as_bool()?,
         })
@@ -163,6 +166,7 @@ pub struct Docker {
     pub on: bool,
     pub containers: Vec<Container>,
     pub images: Vec<Image>,
+    /// Without those of the nodes of Kubernetes.
     pub volumes: Vec<Volume>,
     pub networks: Vec<Network>,
 }
@@ -193,6 +197,8 @@ pub struct Container {
     pub address: String,
     /// The namespace, the pod and the name there, with "/" between them, if Kubernetes made it.
     pub pod: String,
+    /// Whether it is a node of Kubernetes.
+    pub node: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -221,6 +227,11 @@ pub struct Network {
 impl Container {
     pub fn runs(&self) -> bool {
         matches!(self.state.as_str(), "running" | "paused" | "restarting")
+    }
+
+    /// Whether it is the user who starts and stops it, and not Kubernetes.
+    pub fn is_own(&self) -> bool {
+        self.pod.is_empty() && !self.node
     }
 
     pub fn known_as(&self) -> &str {
@@ -254,6 +265,7 @@ pub fn read_docker(json: &[u8]) -> Option<Docker> {
             networks: words(c, "networks")?,
             address: text(c, "address")?,
             pod: text(c, "pod")?,
+            node: c["node"].as_bool()?,
         })
     };
     let image = |i: &Value| {
@@ -265,13 +277,72 @@ pub fn read_docker(json: &[u8]) -> Option<Docker> {
         let (name, driver) = (text(n, "name")?, text(n, "driver")?);
         Some(Network { name, driver, subnet: text(n, "subnet")?, project: text(n, "project")? })
     };
-    Some(Docker {
+    let mut docker = Docker {
         on: json["on"].as_bool()?,
         containers: json["containers"].as_array()?.iter().map(container).collect::<Option<_>>()?,
         images: json["images"].as_array()?.iter().map(image).collect::<Option<_>>()?,
         volumes: json["volumes"].as_array()?.iter().map(volume).collect::<Option<_>>()?,
         networks: json["networks"].as_array()?.iter().map(network).collect::<Option<_>>()?,
-    })
+    };
+    // Each node has four without a name.
+    let of_nodes: Vec<_> =
+        docker.containers.iter().filter(|its| its.node).flat_map(|its| its.volumes.clone()).collect();
+    docker.volumes.retain(|its| !of_nodes.contains(&its.name));
+    Some(docker)
+}
+
+/// A kind of thing that Kubernetes has a list of, also one that the user added.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Type {
+    /// As kubectl takes it, for example deployments.apps.
+    pub name: String,
+    /// As it is called in a YAML file.
+    pub kind: String,
+    pub group: String,
+    /// Whether each of them is in a namespace.
+    pub spaced: bool,
+    pub count: u32,
+}
+
+/// All of one type, with what kubectl tells about each.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Objects {
+    pub columns: Vec<String>,
+    pub all: Vec<Object>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Object {
+    pub space: String,
+    pub name: String,
+    /// Seconds since 1970, or 0 if it does not tell.
+    pub created: u64,
+    /// As many as there are columns.
+    pub cells: Vec<String>,
+}
+
+pub fn read_types(json: &[u8]) -> Option<Vec<Type>> {
+    let json: Value = serde_json::from_slice(json).ok()?;
+    let read = |its: &Value| {
+        let text = |name: &str| its[name].as_str().map(String::from);
+        let (name, kind, group) = (text("name")?, text("kind")?, text("group")?);
+        Some(Type { name, kind, group, spaced: its["namespaced"].as_bool()?, count: its["count"].as_u64()? as u32 })
+    };
+    json.as_array()?.iter().map(read).collect()
+}
+
+pub fn read_objects(json: &[u8]) -> Option<Objects> {
+    let json: Value = serde_json::from_slice(json).ok()?;
+    let words = |of: &Value| -> Option<Vec<String>> {
+        of.as_array()?.iter().map(|word| word.as_str().map(String::from)).collect()
+    };
+    let read = |its: &Value| {
+        let text = |name: &str| its[name].as_str().map(String::from);
+        let created = its["created"].as_i64()?.max(0) as u64;
+        Some(Object { space: text("namespace")?, name: text("name")?, created, cells: words(&its["cells"])? })
+    };
+    let all = json["objects"].as_array()?.iter().map(read).collect::<Option<_>>()?;
+    Some(Objects { columns: words(&json["columns"])?, all })
 }
 
 /// What Kubernetes has.
@@ -493,6 +564,9 @@ impl Tail {
     }
 }
 
+/// Nothing until the first time.
+pub type Latest<T> = Feed<Option<Arc<T>>>;
+
 /// What a vm.exe says that goes on until this is dropped.
 pub struct Feed<T> {
     pub seen: Arc<Mutex<T>>,
@@ -641,6 +715,12 @@ pub enum Work {
     /// Switch Docker on or off.
     Docker(bool),
     Kubernetes(bool),
+    /// Switch Kubernetes on with so many containers as its nodes.
+    Nodes(u32),
+    /// Delete Kubernetes and all that is in it.
+    NoKubernetes,
+    /// Give its nodes images of Docker, after what to call them.
+    Load(String, Vec<String>),
     Cluster(Cluster),
     /// What to do with the cluster of this name: start, stop or rm.
     OfCluster(String, &'static str),
@@ -720,6 +800,11 @@ impl Work {
             Self::Updates(on) => words(&["update", if *on { "on" } else { "off" }]),
             Self::Docker(on) => words(&["docker", machine, if *on { "on" } else { "off" }]),
             Self::Kubernetes(on) => words(&["kubernetes", machine, if *on { "on" } else { "off" }]),
+            Self::Nodes(nodes) => words(&["kubernetes", machine, "on", "--nodes", &nodes.to_string()]),
+            Self::NoKubernetes => words(&["kubernetes", machine, "rm", "--yes"]),
+            Self::Load(_, images) => {
+                words(&["kubernetes", machine, "load"]).into_iter().chain(images.clone()).collect()
+            }
             Self::Cluster(its) => {
                 let mut args = words(&["cluster", &its.name, "new", "--nodes", &its.nodes.to_string()]);
                 args.extend(["--os".into(), its.system.into()]);
@@ -753,10 +838,12 @@ impl Work {
             Self::Docker(false) => "正在停用 Docker…",
             Self::Kubernetes(true) => "正在啟用 Kubernetes…",
             Self::Kubernetes(false) => "正在停用 Kubernetes…",
-            Self::Cluster(_) => "正在建立叢集…",
+            Self::NoKubernetes => "正在刪除…",
+            Self::Nodes(_) | Self::Cluster(_) => "正在建立叢集…",
             Self::OfCluster(_, "start") => "正在開機…",
             Self::OfCluster(_, "stop") => "正在關機…",
             Self::OfCluster(..) => "正在刪除…",
+            Self::Load(what, _) => return format!("正在把 {what} 送到 Kubernetes…"),
             Self::Pull(image) => return format!("正在下載 {image}…"),
             Self::Run(container) => return format!("正在啟動 {}…", container.known_as()),
             Self::Order(order) => return order.begin.clone(),
@@ -768,6 +855,7 @@ impl Work {
     pub fn about(&self) -> Option<&str> {
         match self {
             Self::Run(container) => Some(container.known_as()),
+            Self::Load(what, _) => Some(what),
             Self::Order(order) => Some(&order.what),
             _ => None,
         }
@@ -782,6 +870,8 @@ impl Work {
                 | Self::Init(_)
                 | Self::Docker(_)
                 | Self::Kubernetes(_)
+                | Self::Nodes(_)
+                | Self::NoKubernetes
                 | Self::Cluster(_)
                 | Self::OfCluster(..)
         )
@@ -789,7 +879,8 @@ impl Work {
 
     /// Whether vm.exe finishes it without this window, and it takes long enough to say so.
     pub fn goes_on_alone(&self) -> bool {
-        matches!(self, Self::New(_) | Self::Docker(true) | Self::Kubernetes(true) | Self::Cluster(_))
+        let on = matches!(self, Self::Docker(true) | Self::Kubernetes(true) | Self::Nodes(_));
+        on || matches!(self, Self::New(_) | Self::Cluster(_))
     }
 }
 
@@ -954,12 +1045,21 @@ impl Host {
         });
     }
 
-    pub fn watch_docker(&self, machine: &str) -> Feed<Option<Arc<Docker>>> {
+    pub fn watch_docker(&self, machine: &str) -> Latest<Docker> {
         self.feed(&["docker", machine, "watch"], u64::MAX, |seen, line| *seen = read_docker(line).map(Arc::new))
     }
 
-    pub fn watch_kube(&self, machine: &str) -> Feed<Option<Arc<Kube>>> {
+    pub fn watch_kube(&self, machine: &str) -> Latest<Kube> {
         self.feed(&["kubernetes", machine, "watch"], u64::MAX, |seen, line| *seen = read_kube(line).map(Arc::new))
+    }
+
+    pub fn watch_types(&self, machine: &str) -> Latest<Vec<Type>> {
+        self.feed(&["kubernetes", machine, "kinds"], u64::MAX, |seen, line| *seen = read_types(line).map(Arc::new))
+    }
+
+    pub fn watch_objects(&self, machine: &str, of: &str) -> Latest<Objects> {
+        let take = |seen: &mut Option<Arc<Objects>>, line: &[u8]| *seen = read_objects(line).map(Arc::new);
+        self.feed(&["kubernetes", machine, "list", of], u64::MAX, take)
     }
 
     pub fn follow_pod(&self, machine: &str, pod: &Pod) -> Feed<Tail> {

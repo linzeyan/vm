@@ -57,7 +57,7 @@ func (m *Machine) docker(args []string) error {
 // switchDocker starts the machine if it is off.
 func (m *Machine) switchDocker(to string) error {
 	if to == "off" && m.Kubernetes && m.Cluster == "" {
-		if err := m.switchKubernetes("off"); err != nil {
+		if err := m.switchKubernetes("off", 0); err != nil {
 			return err
 		}
 	}
@@ -159,7 +159,8 @@ type container struct {
 	Name     string   `json:"name"`
 	Project  string   `json:"project"` // of Compose, and what the container is there
 	Service  string   `json:"service"`
-	Pod      string   `json:"pod"` // of Kubernetes: its namespace, the pod and what the container is there, with / between them
+	Pod      string   `json:"pod"`  // of Kubernetes: its namespace, the pod and what the container is there, with / between them
+	Node     bool     `json:"node"` // whether it is a node of the Kubernetes of this machine
 	Image    string   `json:"image"`
 	ImageID  string   `json:"imageID"`
 	Created  int64    `json:"created"` // Unix time
@@ -269,7 +270,7 @@ func (d *dockerAPI) containers() ([]container, error) {
 			continue
 		}
 		c := container{
-			ID: a.ID, Project: a.Labels.project(), Service: a.Labels["com.docker.compose.service"], Pod: a.Labels.pod(),
+			ID: a.ID, Project: a.Labels.project(), Service: a.Labels["com.docker.compose.service"], Pod: a.Labels.pod(), Node: a.Labels["k3d.cluster"] == k3dCluster,
 			Image: a.Image, ImageID: a.ImageID, Created: a.Created, State: a.State,
 			Networks: slices.Sorted(maps.Keys(a.NetworkSettings.Networks)),
 		}
@@ -295,7 +296,7 @@ func (d *dockerAPI) containers() ([]container, error) {
 			}
 		}
 		c.webPort = webPort(inside)
-		if c.Pod == "" {
+		if c.Pod == "" && !c.Node {
 			c.Address = c.address()
 		}
 		slices.Sort(c.Ports)
