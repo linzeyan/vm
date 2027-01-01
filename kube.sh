@@ -7,6 +7,12 @@ flock 9
 bin=/usr/local/bin/k3s
 service=k3s
 [ "$role" = server ] || service=k3s-agent
+quietly() {
+  "$@" >/run/vm-kube.log 2>&1 || {
+    cat /run/vm-kube.log
+    return 1
+  }
+}
 case $1 in
 off)
   if [ -d /run/systemd/system ]; then
@@ -15,13 +21,13 @@ off)
     rc-update -q del $service default || true
     rc-service -q $service stop
   fi
-  k3s-killall.sh
-  [ ! -x /usr/bin/docker ] || docker ps -aq --filter label=io.kubernetes.pod.uid | xargs -r docker rm -f
+  quietly k3s-killall.sh
+  [ ! -x /usr/bin/docker ] || docker ps -aq --filter label=io.kubernetes.pod.uid | xargs -r docker rm -f >/dev/null
   exit
   ;;
 remove)
   for service in k3s k3s-agent; do
-    [ ! -x /usr/local/bin/$service-uninstall.sh ] || $service-uninstall.sh
+    [ ! -x /usr/local/bin/$service-uninstall.sh ] || quietly $service-uninstall.sh
   done
   rm -rf /etc/rancher /var/lib/rancher
   exit
@@ -62,7 +68,14 @@ installed=/etc/rancher/k3s/vm-installed-$service
 if ! [ -e $installed ]; then
   . /etc/os-release
   case $ID in
-  rocky | almalinux) dnf -y install "kernel-modules-extra-$(uname -r)" || dnf -y install kernel-modules-extra ;;
+  alpine) apk --wait 600 add iptables ;;
+  rocky | almalinux)
+    dnf -y install "kernel-modules-extra-$(uname -r)" || dnf -y install kernel-modules-extra
+    if ! modprobe xt_comment; then
+      echo "The kernel was updated: restart the machine, then try again"
+      exit 1
+    fi
+    ;;
   esac
   curl -fsSL --retry 3 -o /tmp/k3s-install.sh https://get.k3s.io
   INSTALL_K3S_SKIP_DOWNLOAD=binary INSTALL_K3S_SKIP_START=true sh /tmp/k3s-install.sh "$role"
@@ -71,7 +84,10 @@ if ! [ -e $installed ]; then
 fi
 if [ -d /run/systemd/system ]; then
   systemctl enable $service
-  timeout 600 systemctl restart $service
+  timeout 600 systemctl restart $service || {
+    journalctl -u $service -n 50 --no-pager
+    exit 1
+  }
 else
   rc-update -q add $service default
   rc-service -q $service restart 9>&-

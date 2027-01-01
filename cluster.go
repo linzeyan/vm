@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -250,6 +251,11 @@ func startCluster(name string, members []*Machine) error {
 		config := fmt.Sprintf(kubeOfAgent, server.lanAddress(), token, m.lanAddress(), cards[i])
 		if err := m.runKubeScript(clients[i], roleAgent, config, "on"); err != nil {
 			return err
+		}
+		if err := api.waitForNode(m.Name, 10*time.Minute); err != nil {
+			last, _ := output(clients[i], "sudo sh -c 'tail -n 50 /var/log/k3s-agent.log || journalctl -u k3s-agent -n 50 --no-pager'")
+			log := m.path("kubernetes.log")
+			return problemf("kubernetes", "%s does not join the cluster: %w\nOutput: %s", m.Name, errors.Join(err, os.WriteFile(log, []byte(last+"\n"), 0o600)), log)
 		}
 		return m.change(func() { m.Joined = true })
 	})

@@ -184,6 +184,24 @@ func (k *kubeAPI) forgetNode(name string) error {
 	return nil
 }
 
+// waitForNode returns when the node can take pods.
+func (k *kubeAPI) waitForNode(name string, patience time.Duration) error {
+	for begin := time.Now(); ; time.Sleep(time.Second) {
+		var n kubeNode
+		r, err := k.get("/api/v1/nodes/"+name, nil)
+		if err == nil {
+			err = json.UnmarshalRead(r.Body, &n)
+			r.Body.Close()
+		}
+		if err == nil && n.tell().Ready {
+			return nil
+		}
+		if time.Since(begin) > patience {
+			return cmp.Or(err, errors.New("it is not ready"))
+		}
+	}
+}
+
 func (k *kubeAPI) services() ([]service, error) {
 	r, err := k.get(kubePaths["services"], nil)
 	if err != nil {

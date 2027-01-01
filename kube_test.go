@@ -259,6 +259,34 @@ func TestNodeIsForgottenWithItsPassword(t *testing.T) {
 	}
 }
 
+// On Alpine the agent runs at once, but may end again and again without ever becoming a node.
+func TestNodeCountsOnlyWhenItTakesPods(t *testing.T) {
+	status := func(ready string) string {
+		return `{"metadata":{"name":"kube-2"},"status":{"conditions":[{"type":"Ready","status":"` + ready + `"}]}}`
+	}
+	answers := []string{"", status("False"), status("True"), status("False")}
+	k := fakeKube(t, func(w http.ResponseWriter, r *http.Request) {
+		answer := answers[0]
+		if len(answers) > 1 {
+			answers = answers[1:]
+		}
+		if r.URL.Path != "/api/v1/nodes/kube-2" || answer == "" {
+			w.WriteHeader(http.StatusNotFound)
+			answer = `{"message":"not found"}`
+		}
+		fmt.Fprint(w, answer)
+	})
+	if err := k.waitForNode("kube-2", time.Minute); err != nil || len(answers) != 1 {
+		t.Errorf("%d answers are left: %v", len(answers), err)
+	}
+	if err := k.waitForNode("kube-2", 0); err == nil || err.Error() != "it is not ready" {
+		t.Errorf("got %v", err)
+	}
+	if err := k.waitForNode("kube-3", 0); err == nil || err.Error() != "not found" {
+		t.Errorf("got %v", err)
+	}
+}
+
 func TestServerOfAClusterStaysWhereItIs(t *testing.T) {
 	small := &Machine{Name: "small", CPUs: 1, MemoryMB: 3072, Node: 1}
 	big := &Machine{Name: "big", CPUs: 2, MemoryMB: 2048, Node: 2}
