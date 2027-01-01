@@ -32,7 +32,7 @@ func (m *Machine) launch(qemu string) error {
 	}
 	cmd := exec.Command(filepath.Join(qemu, qemuProgram),
 		"-name", m.Name, "-L", m.firmware(qemu),
-		"-accel", "whpx", "-accel", "tcg,tb-size=256", "-cpu", "max",
+		"-accel", "whpx", "-accel", "tcg", "-cpu", "max",
 		"-smp", strconv.Itoa(m.CPUs), "-m", strconv.Itoa(m.MemoryMB),
 		"-object", "main-loop,id=main-loop,thread-pool-min=64",
 		"-drive", "id=disk,if=virtio,file="+diskFile+",format=qcow2,discard=unmap,werror=stop",
