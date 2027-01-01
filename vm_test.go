@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json/v2"
@@ -19,6 +20,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -508,6 +510,45 @@ func TestQEMUIsAskedOnlyInNeed(t *testing.T) {
 	m.goOnIfDiskFull()
 	if len(asked) != 2 || !strings.Contains(<-asked, "query-status") || !strings.Contains(<-asked, `"cont"`) {
 		t.Error("a machine that waits for disk space was not told to go on")
+	}
+}
+
+// The same while it starts: a slow machine takes minutes, and each command that waits for the login asks.
+func TestWaitForTheLoginRarelyAsksQEMU(t *testing.T) {
+	useTempHome(t)
+	m := saved(t, "dev")
+	l, err := net.Listen("unix", m.path(qmpSocket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	var asked atomic.Int32
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			asked.Add(1)
+			c.Close()
+		}
+	}()
+	qemu := running(t, filepath.Join(t.TempDir(), qemuProgram))
+	m.started(t, qemu)
+
+	ctx, giveUp := context.WithCancelCause(t.Context())
+	go m.watchStart(ctx, giveUp)
+	time.Sleep(3500 * time.Millisecond)
+	if n := asked.Load(); n != 0 || ctx.Err() != nil {
+		t.Errorf("%d connections in 3 seconds, %v", n, context.Cause(ctx))
+	}
+	qemu.Process.Kill()
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+	}
+	if err := context.Cause(ctx); err == nil || !strings.Contains(err.Error(), "stopped while starting") {
+		t.Errorf("QEMU ended, and the wait goes on: %v", err)
 	}
 }
 

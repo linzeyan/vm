@@ -321,14 +321,25 @@ func (m *Machine) waitForLogin() (*ssh.Client, error) {
 
 // watchStart ends the wait for a login when the machine cannot get there.
 func (m *Machine) watchStart(ctx context.Context, giveUp context.CancelCauseFunc) {
+	stopped := func() {
+		giveUp(m.memoryOr(problemf("interrupted", "%s stopped while starting: %s", m.Name, m.qemuLog())))
+	}
+	qemu, err := m.openQEMU()
+	if err != nil {
+		stopped()
+		return
+	}
+	defer windows.CloseHandle(qemu)
 	alive := time.Now()
-	for range time.Tick(time.Second) {
+	for second := 1; ; second++ {
+		state, _ := windows.WaitForSingleObject(qemu, 1000)
 		switch {
 		case ctx.Err() != nil:
 			return
-		case !m.running():
-			giveUp(m.memoryOr(problemf("interrupted", "%s stopped while starting: %s", m.Name, m.qemuLog())))
-		case m.diskFull():
+		case state != uint32(windows.WAIT_TIMEOUT):
+			stopped()
+			return
+		case second%5 == 0 && m.diskFull():
 			giveUp(problemf("disk full", "%s cannot write to its disk file and waits: make space on the disk of Windows and it goes on", m.Name))
 		case m.emulated() || !m.waitsForCPU():
 			alive = time.Now()
