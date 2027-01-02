@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWebPort(t *testing.T) {
@@ -97,6 +98,7 @@ func TestNamesLeadToContainers(t *testing.T) {
 			t.Fatal(err)
 		}
 		fmt.Fprintf(to, "POST /a%%3Fb HTTP/1.1\r\nHost: %s\r\nContent-Length: 4\r\n\r\nbo", c.host)
+		time.Sleep(20 * time.Millisecond) // Who refuses has answered by now.
 		fmt.Fprint(to, "dy")
 		r, err := http.ReadResponse(bufio.NewReader(to), nil)
 		if err != nil {
