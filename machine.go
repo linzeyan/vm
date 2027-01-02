@@ -222,7 +222,7 @@ func (m *Machine) start() (*ssh.Client, error) {
 		tell("starting", "starting %s%s", m.Name, note)
 	}
 	client, err := m.waitForLogin()
-	for tries := 0; errors.Is(err, errCPUsHang) && tries < 3; tries++ {
+	for tries := 0; errors.Is(err, errHangs) && tries < 3; tries++ {
 		if err = m.restartHung(); err == nil {
 			client, err = m.waitForLogin()
 		}
@@ -344,20 +344,27 @@ func (m *Machine) watchStart(ctx context.Context, giveUp context.CancelCauseFunc
 			return
 		case second%5 == 0 && m.diskFull():
 			giveUp(problemf("disk full", "%s cannot write to its disk file and waits: make space on the disk of Windows and it goes on", m.Name))
+		case second%5 == 0 && m.crashed():
+			giveUp(fmt.Errorf("%w, see %s", errHangs, m.path("serial.log")))
 		case m.emulated() || !m.waitsForCPU():
 			alive = time.Now()
 		case time.Since(alive) > 10*time.Second:
-			giveUp(errCPUsHang)
+			giveUp(fmt.Errorf("%w, see %s", errHangs, m.path("serial.log")))
 		}
 	}
 }
 
-var errCPUsHang = errors.New("the other CPUs of the machine do not start")
+var errHangs = errors.New("the machine does not get through its start")
 
 // waitsForCPU tells whether Linux is starting its other CPUs. That takes a moment, but rarely it never ends.
 func (m *Machine) waitsForCPU() bool {
 	b, _ := os.ReadFile(m.path("serial.log"))
 	return bytes.HasSuffix(bytes.TrimSpace(b), []byte("Booting SMP configuration:"))
+}
+
+func (m *Machine) crashed() bool {
+	b, _ := os.ReadFile(m.path("serial.log"))
+	return bytes.Contains(b, []byte("Kernel panic - not syncing"))
 }
 
 func (m *Machine) restartHung() error {
@@ -366,7 +373,7 @@ func (m *Machine) restartHung() error {
 		return err
 	}
 	defer unlock()
-	if m.running() && !m.waitsForCPU() {
+	if m.running() && !m.waitsForCPU() && !m.crashed() {
 		return nil
 	}
 	tell("hangs", "%s hangs, starting it again", m.Name)

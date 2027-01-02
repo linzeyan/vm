@@ -1032,24 +1032,26 @@ func TestPortsAreAddedAndRemoved(t *testing.T) {
 	}
 }
 
-// Seen once in about a hundred starts: the boot stops for good at this line, and only a new start helps.
-func TestHangingCPUIsNoticed(t *testing.T) {
+// Each seen once in about a hundred starts: the boot stops for good at the end of these lines, and only a new start helps.
+func TestHangingStartIsNoticed(t *testing.T) {
 	useTempHome(t)
 	m := &Machine{Name: "dev"}
 	if err := os.MkdirAll(m.path(""), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	const hanging = "[    1.69] smp: Bringing up secondary CPUs ...\r\n[    1.69] smpboot: x86: Booting SMP configuration:\r\n"
-	for log, want := range map[string]bool{
-		"":      false,
-		hanging: true,
-		hanging + "[    1.72] .... node  #0, CPUs:      #1\r\n": false,
+	const starts = hanging + "[    1.72] .... node  #0, CPUs:      #1\r\n"
+	for log, want := range map[string]struct{ waits, crashed bool }{
+		"":      {},
+		hanging: {waits: true},
+		starts:  {},
+		starts + "[    3.49] Oops: int3: 0000 [#1] SMP NOPTI\r\n[    3.57] Kernel panic - not syncing: Fatal exception in interrupt\r\n[    7.77] Shutting down cpus with NMI\r\n": {crashed: true},
 	} {
 		if err := os.WriteFile(m.path("serial.log"), []byte(log), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := m.waitsForCPU(); got != want {
-			t.Errorf("%q: got %v", log, got)
+		if waits, crashed := m.waitsForCPU(), m.crashed(); waits != want.waits || crashed != want.crashed {
+			t.Errorf("%q: waits %v, crashed %v", log, waits, crashed)
 		}
 	}
 }
