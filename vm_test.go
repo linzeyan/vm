@@ -38,7 +38,16 @@ func useTempHome(t *testing.T) {
 	t.Cleanup(func() { retry(func() error { return os.RemoveAll(home) }) })
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("XDG_DATA_HOME", t.TempDir()) // A socket cannot have a long path.
+	data, err := os.MkdirTemp("", "vm") // A socket cannot have a long path, and t.TempDir has the name of the test in it.
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := retry(func() error { return os.RemoveAll(data) }); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Setenv("XDG_DATA_HOME", data)
 	t.Setenv("XDG_CACHE_HOME", "")
 	if err := private(dataDir(), true); err != nil {
 		t.Fatal(err)
