@@ -58,8 +58,15 @@ if [ -e $unfinished ] && there; then
   $k3d cluster delete vm
 fi
 export K3D_DEBUG_NODE_WAIT_BACKOFF_LIMIT=$((patience * 2))
+until=$(($(date +%s) + patience))
+twice() {
+  "$@" || {
+    [ "$(date +%s)" -lt $until ]
+    "$@"
+  }
+}
 if there; then
-  $k3d cluster start vm --timeout "${patience}s"
+  twice $k3d cluster start vm --timeout "${patience}s"
 else
   touch $unfinished
   cat >$kubectl <<'END'
@@ -77,16 +84,9 @@ fi
 exec /bin/kubectl "$@"
 END
   chmod 755 $kubectl
-  create() {
-    $k3d cluster create vm --image "$(head -n 1 $images)" --servers 1 --agents $((nodes - 1)) --no-lb --api-port 127.0.0.1:6443 \
-      --subnet auto --k3s-arg '--disable=traefik,gateway-api-crd,metrics-server@server:0' --kubeconfig-update-default=false \
-      --volume $kubectl:/usr/local/bin/kubectl@server:0 --timeout "${patience}s"
-  }
-  until=$(($(date +%s) + patience))
-  create || {
-    [ "$(date +%s)" -lt $until ]
-    create
-  }
+  twice $k3d cluster create vm --image "$(head -n 1 $images)" --servers 1 --agents $((nodes - 1)) --no-lb --api-port 127.0.0.1:6443 \
+    --subnet auto --k3s-arg '--disable=traefik,gateway-api-crd,metrics-server@server:0' --kubeconfig-update-default=false \
+    --volume $kubectl:/usr/local/bin/kubectl@server:0 --timeout "${patience}s"
   rm $unfinished
 fi
 mkdir -p /etc/rancher/k3s
