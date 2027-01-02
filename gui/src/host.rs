@@ -887,7 +887,8 @@ impl Work {
 /// What the threads tell the window.
 pub enum Message {
     Machines(Result<Vec<Machine>, String>),
-    About(Option<About>),
+    /// With the time of the question: a slow answer to an earlier one may come later.
+    About(Instant, Option<About>),
     Working(String, Notice),
     Done(String, Result<(), Notice>),
 }
@@ -1006,10 +1007,10 @@ impl Host {
     }
 
     pub fn learn_about(&self) {
-        let host = self.clone();
+        let (host, asked) = (self.clone(), Instant::now());
         thread::spawn(move || {
             let about = host.about();
-            host.tell(Message::About(about));
+            host.tell(Message::About(asked, about));
         });
     }
 

@@ -229,6 +229,8 @@ pub struct App {
     pub about: Option<About>,
     /// The version of vm.exe when this window was opened.
     pub first_version: Option<String>,
+    /// When the question was asked that `about` is the answer to.
+    learned: Option<Instant>,
     /// Whether vm.exe just found that there is no newer version.
     pub newest: bool,
     /// By the name of the machine. What is about something in it has "/" and a name for that behind it.
@@ -322,6 +324,7 @@ impl App {
             trouble: None,
             about: None,
             first_version: None,
+            learned: None,
             newest: false,
             jobs: BTreeMap::new(),
             failures: BTreeMap::new(),
@@ -382,7 +385,9 @@ impl App {
             match message {
                 Message::Machines(Ok(machines)) => self.see(machines),
                 Message::Machines(Err(why)) => self.trouble = Some(why),
-                Message::About(about) => {
+                Message::About(asked, _) if self.learned.is_some_and(|last| asked < last) => {}
+                Message::About(asked, about) => {
+                    self.learned = Some(asked);
                     if let Some(about) = &about {
                         self.first_version.get_or_insert_with(|| about.version.clone());
                     }
