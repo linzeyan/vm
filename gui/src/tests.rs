@@ -327,6 +327,12 @@ fn idle(window: &mut Harness<App>) {
     until(window, |app| app.jobs.is_empty());
 }
 
+/// A short job may have begun and ended before anyone looks at the jobs, so this asks what vm.exe was called for.
+fn done(window: &mut Harness<App>, fake: &Fake, runs: usize) {
+    until(window, |_| fake.asked().iter().filter(|asked| asked.starts_with("run")).count() == runs);
+    idle(window);
+}
+
 fn write(window: &mut Harness<App>, field: &str, text: &str) {
     click(window, field);
     window.event(egui::Event::Text(text.into()));
@@ -1464,8 +1470,7 @@ fn files_go_into_a_container_and_out_of_it() {
 
     fake.put("do", "cat >got");
     click(&mut window, "放進檔案…");
-    until(&mut window, |app| !app.jobs.is_empty());
-    idle(&mut window);
+    done(&mut window, &fake, 1);
     assert_eq!(fs::read(fake.folder.join("got")).unwrap(), b"some\0thing");
     let asked = fake.asked().into_iter().rfind(|asked| asked.starts_with("run")).unwrap();
     assert!(asked.contains(r#"cat >"$t"/'it'\''s mine.txt' && docker cp "$t"/'it'\''s mine.txt' 'bbb:/'"#), "{asked}");
@@ -1473,8 +1478,7 @@ fn files_go_into_a_container_and_out_of_it() {
     fake.put("do", "printf 'from\\0inside'");
     until(&mut window, |app| app.inside.as_ref().is_some_and(|its| its.feed.ended()));
     click(&mut window, "把 entry point.sh 存到電腦…");
-    until(&mut window, |app| !app.jobs.is_empty());
-    idle(&mut window);
+    done(&mut window, &fake, 2);
     assert_eq!(fs::read(&mine).unwrap(), b"from\0inside");
     let asked = fake.asked().into_iter().rfind(|asked| asked.starts_with("run")).unwrap();
     assert_eq!(asked, "run dev sh -c docker cp --follow-link 'bbb:/entry point.sh' - | tar -xOf -");
@@ -1509,12 +1513,10 @@ fn images_go_to_a_file_and_come_back() {
     click(&mut window, "選取 nginx:alpine");
     click(&mut window, "選取 busybox:latest");
     click(&mut window, "匯出…");
-    until(&mut window, |app| !app.jobs.is_empty());
-    idle(&mut window);
+    done(&mut window, &fake, 1);
     assert_eq!(fs::read(&mine).unwrap(), b"images");
     click(&mut window, "匯入…");
-    until(&mut window, |app| !app.jobs.is_empty());
-    idle(&mut window);
+    done(&mut window, &fake, 2);
     assert_eq!(fs::read(fake.folder.join("got")).unwrap(), b"images");
     let save = "run dev docker save nginx:alpine busybox:latest busybox:1.37";
     assert_eq!(fake.asked(), [save, "run dev docker load"]);
@@ -2394,8 +2396,7 @@ fn a_yaml_file_goes_to_the_server() {
     click(&mut window, "Kubernetes");
     until(&mut window, kube_is_seen);
     click(&mut window, "套用 YAML…");
-    until(&mut window, |app| !app.jobs.is_empty());
-    idle(&mut window);
+    done(&mut window, &fake, 1);
     assert_eq!(fake.asked(), ["run dev kubectl apply --filename -"]);
     assert_eq!(fs::read_to_string(fake.folder.join("applied")).unwrap(), "kind: Service\n");
 }
