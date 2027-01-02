@@ -2,7 +2,6 @@
 
 use std::cell::RefCell;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -198,8 +197,10 @@ impl Fake {
     }
 
     fn program(&self, text: &str) {
-        fs::write(self.folder.join("program"), text).unwrap();
-        fs::set_permissions(self.folder.join("program"), fs::Permissions::from_mode(0o700)).unwrap();
+        self.put("text", text);
+        let mut install = std::process::Command::new("install");
+        let made = install.args(["-m", "700", "text", "program"]).current_dir(&self.folder).status().unwrap();
+        assert!(made.success());
         fs::rename(self.folder.join("program"), self.folder.join("vm.exe")).unwrap();
     }
 
@@ -301,6 +302,7 @@ fn fonts() -> &'static str {
     })
 }
 
+#[track_caller]
 fn until(window: &mut Harness<App>, mut right: impl FnMut(&App) -> bool) {
     let begin = Instant::now();
     loop {
@@ -323,11 +325,13 @@ fn click(window: &mut Harness<App>, name: &str) {
     window.run_steps(3);
 }
 
+#[track_caller]
 fn idle(window: &mut Harness<App>) {
     until(window, |app| app.jobs.is_empty());
 }
 
 /// A short job may have begun and ended before anyone looks at the jobs, so this asks what vm.exe was called for.
+#[track_caller]
 fn done(window: &mut Harness<App>, fake: &Fake, runs: usize) {
     until(window, |_| fake.asked().iter().filter(|asked| asked.starts_with("run")).count() == runs);
     idle(window);
